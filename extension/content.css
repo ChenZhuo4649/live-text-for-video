@@ -115,9 +115,20 @@
   font-family: -apple-system, "Hiragino Sans", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 
+/* ⚠️ 选中时必须让文字显形。
+ *
+ * 以前这里写的是 `-webkit-text-fill-color: transparent` —— 于是框选之后只剩一个空蓝框，
+ * 用户完全看不到"识别出来的字"。之所以在 B 站上像是能看到字，是因为 B 站的字幕是
+ * **DOM 文字**（`span.bili-subtitle-x-subtitle-panel-text`），白字垫在我们层下面透出来；
+ * YouTube 的字幕烧在画面像素里，没有 DOM 文字垫底，空框就露馅了。
+ *
+ * 不选中时依然完全透明（见上面 .lt-t 的规则），不影响看片。 */
 #livetext-layer .lt-t::selection {
-  background: rgba(10, 132, 255, 0.38);
-  -webkit-text-fill-color: transparent;
+  background: rgba(10, 132, 255, 0.45);
+  -webkit-text-fill-color: #ffffff !important;
+  color: #ffffff !important;
+  /* 浅色画面上纯白字会糊在一起，加一点阴影保证可读 */
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
 }
 
 /* 识别完成时整体亮一下再淡出，让用户知道「哪里有字」。

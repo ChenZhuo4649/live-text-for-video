@@ -155,13 +155,36 @@
   // 所以只对「够大、且在视口内真的可见」的视频出小标，把预览小窗排除掉。
   const MIN_MAIN_VIDEO_AREA = 400 * 225;
 
+  // 可见面积至少占视频元素面积的一半，才算「主视频」。
+  //
+  // ⚠️ 以前只要「露出一条 ≥ 40px」就算，于是出现过这样的翻车：
+  //    YouTube 的播放器被滚到视口上方（实测 rect.top = -630，只剩 68px 露头），
+  //    仍被判为主视频 → frameRect 给出负的 y → 裁剪时把页面顶部的导航栏当成了视频画面，
+  //    OCR 认出来的是「Youtube P / 搜索 / =」，文字层也被摆到视口外。
+  //    加这条比例阈值，「大部分已经不在视口里」的视频就不会再被认为是主视频。
+  const MIN_VISIBLE_RATIO = 0.5;
+
   function isMainVideo(v) {
     if (!isUsable(v)) return false;
     const r = v.getBoundingClientRect();
     if (r.width * r.height < MIN_MAIN_VIDEO_AREA) return false;
     const visW = Math.min(r.right, window.innerWidth) - Math.max(r.left, 0);
     const visH = Math.min(r.bottom, window.innerHeight) - Math.max(r.top, 0);
-    return visW > 40 && visH > 40;
+    if (visW <= 40 || visH <= 40) return false;
+    return visW * visH >= MIN_VISIBLE_RATIO * r.width * r.height;
+  }
+
+  // 把矩形夹进视口（CSS 像素）。
+  //
+  // 为什么必须夹：截图只截得到**视口内**的像素，所以"能拿去 OCR 的画面"
+  // 永远等于「视频可见画面 ∩ 视口」。不夹的话，矩形落到视口外就会得到负坐标，
+  // drawImage 拿负的源坐标会画到画布之外，裁出来的图和想要的画面完全不是一回事。
+  function clipToViewport(r) {
+    const l = Math.max(r.x, 0);
+    const t = Math.max(r.y, 0);
+    const rr = Math.min(r.x + r.w, window.innerWidth);
+    const bb = Math.min(r.y + r.h, window.innerHeight);
+    return { x: l, y: t, w: Math.max(0, rr - l), h: Math.max(0, bb - t) };
   }
 
   // 元素的**内容盒**（扣掉 border + padding）。object-fit 参考的就是这个盒子，
@@ -225,6 +248,8 @@
    *   ① 由 object-fit 定「内容渲染尺寸」
    *   ② 由 object-position 定它落在元素内容盒的哪个位置
    *   ③ 超出元素盒的部分会被裁掉 ⇒ 可见区 = 内容框 ∩ 元素内容盒
+   *   ④ 最后再和视口求交（见 clipToViewport）——
+   *      因为截图只截得到视口内的像素，「能拿去 OCR 的画面」就是这个交集。
    */
   function frameRect(v) {
     const rx = v.getBoundingClientRect();
@@ -232,7 +257,7 @@
     const vh = v.videoHeight;
     const box = contentBoxRect(v, rx);
     if (!vw || !vh || box.w <= 0 || box.h <= 0) {
-      return { x: rx.left, y: rx.top, w: rx.width, h: rx.height };
+      return clipToViewport({ x: rx.left, y: rx.top, w: rx.width, h: rx.height });
     }
 
     const cs = getComputedStyle(v);
@@ -273,12 +298,13 @@
     const t = Math.max(y, box.y);
     const r = Math.min(x + cw, box.x + box.w);
     const b = Math.min(y + ch, box.y + box.h);
-    return {
+    // ④ 再和视口求交：截图截不到视口外的东西，坐标也必须是视口内的
+    return clipToViewport({
       x: l,
       y: t,
       w: Math.max(0, r - l),
       h: Math.max(0, b - t),
-    };
+    });
   }
 
   // ---------- 小标 ----------
@@ -406,23 +432,22 @@
   async function cropToBase64(dataUrl, f) {
     const img = await loadImage(dataUrl);
     const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(1, Math.round(f.w * dpr));
-    const h = Math.max(1, Math.round(f.h * dpr));
+    // 源矩形按截图的实际像素范围夹紧。
+    // frameRect 已经和视口求过交，正常情况这里不会触发；但布局抖动（视频贴边、全屏切换中途、
+    // 分数 dpr 的取整误差）仍可能让它越界 1px，而 drawImage 一旦拿到负的/超界的源坐标，
+    // 会把**画面之外的东西**一起画进来 —— 实测出现过裁到页面顶部导航、OCR 认出一堆无关文字。
+    // 这一层是兜底：宁可少裁一像素，也不要把不相干的画面喂给 OCR。
+    const maxW = img.naturalWidth;
+    const maxH = img.naturalHeight;
+    const sx = Math.max(0, Math.min(maxW - 1, Math.round(f.x * dpr)));
+    const sy = Math.max(0, Math.min(maxH - 1, Math.round(f.y * dpr)));
+    const w = Math.max(1, Math.min(maxW - sx, Math.round(f.w * dpr)));
+    const h = Math.max(1, Math.min(maxH - sy, Math.round(f.h * dpr)));
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
     const ctx = c.getContext('2d');
-    ctx.drawImage(
-      img,
-      Math.round(f.x * dpr),
-      Math.round(f.y * dpr),
-      w,
-      h,
-      0,
-      0,
-      w,
-      h
-    );
+    ctx.drawImage(img, sx, sy, w, h, 0, 0, w, h);
     // 顺手给裁剪结果做个体检：**全黑 / 几乎全黑 / 有内容但没字** 是完全不同的病。
     // 实测光看「画面里没有识别到文字」这一句，永远分不出是「裁到黑边」还是「那帧真没字」。
     try {
