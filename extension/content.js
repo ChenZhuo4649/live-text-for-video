@@ -874,10 +874,11 @@
 
   // ---------- 主流程 ----------
 
-  // 真正干活的识别流程。「手动点小标」和「暂停即自动识别」都走这里，
+  // 真正干活的识别流程。「手动点小标/快捷键」和「暂停即自动识别」都走这里，
   // 避免两套逻辑各写一遍、以后改一处忘一处。
-  // 两者**唯一的差异**是 showHint：手动恒为 true；自动按面板开关（默认 false）。
-  async function runRecognize({ showHint = true } = {}) {
+  // showHint：手动恒为 true；自动按面板开关（默认 false）。
+  // auto：true 表示「暂停即自动识别」触发，遇到纯画面（0 行文字）时静默结束不打扰用户。
+  async function runRecognize({ showHint = true, auto = false } = {}) {
     if (state === 'busy') return;
     if (!isUsable(activeVideo)) return;
 
@@ -974,7 +975,24 @@
       ocrRawLines = (res.lines || []).length;
 
       const lines = (res.lines || []).filter((l) => l.conf >= MIN_CONF);
-      if (!lines.length) throw new Error('画面里没有识别到文字');
+      if (!lines.length) {
+        // 识别过程本身正常，只是这一帧画面里没有文字：作为正常空结果处理，
+        // 不抛异常、不写 console.error，避免扩展「错误」页堆积误报红标。
+        state = 'idle';
+        releaseBusy();
+        btn.classList.remove('lt-busy', 'lt-active');
+        console.log(
+          '[Live Text] 当前画面未识别到文字，耗时 ' + res.elapsed_ms + 'ms ' +
+          JSON.stringify(lastCropStats || {})
+        );
+        if (!auto) {
+          btn.title = '当前画面未识别到文字';
+          showToast('画面里没有识别到文字', { duration: 2000 });
+        } else {
+          btn.title = DEFAULT_BTN_TITLE;
+        }
+        return;
+      }
 
       // 截图/OCR 是异步的；期间播放器可能切入全屏或改变布局。
       // 比较**未裁剪画面**的宽高比：轻度滚动不会影响宽高比，只有 object-fit: cover 切全屏等
@@ -1006,6 +1024,14 @@
       btn.title = '已识别 ' + lines.length + ' 处文字，鼠标移到画面上拖选即可复制';
       console.log('[Live Text] 识别到 ' + lines.length + ' 行，耗时 ' + res.elapsed_ms + 'ms');
     } catch (err) {
+      // 过期任务的失败（例如中途用户切走标签页或恢复播放）不算当前故障，
+      // 只打普通日志、不污染扩展「错误」页，也不更新界面。
+      if (stale()) {
+        releaseBusy();
+        console.log('[Live Text] 识别任务已过期，忽略后续异常: token=' + token + ' 当前=' + taskToken, err);
+        return;
+      }
+
       console.error('[Live Text]', err);
 
       // ── 现场快照（截图式诊断）──
@@ -1036,17 +1062,6 @@
       // ⚠️ 必须 JSON.stringify 拼进**消息字符串**里：
       //    扩展的「错误」页只把第一个参数字符串化，对象参数会显示成 [object Object]（实测踩过）。
       console.error('[Live Text] 诊断 ' + JSON.stringify(diag));
-
-      // ⚠️ 过期任务的失败**一个字都不许写到界面上**。
-      //    它是为「出发那一刻的那个视频」跑的，现在小标已经属于别人 ——
-      //    把 A 的报错连同 A 的坐标盖到 B 的画面上，比什么都不显示更糟：
-      //    用户会照着 A 的坐标去查 B 的毛病（实测复现：B 画面上弹着 A 的抓帧失败）。
-      //    日志照打，排障照样用得上；UI 保持新主人自己的样子。
-      if (stale()) {
-        releaseBusy();
-        console.error('[Live Text] 识别任务已过期，只记录不更新界面: token=' + token + ' 当前=' + taskToken);
-        return;
-      }
 
       const msg = err && err.message ? err.message : String(err);
       btn.classList.remove('lt-busy');
@@ -1105,8 +1120,8 @@
       if (activeVideo !== v) return;
       if (state !== 'idle') return;
       if (!btn || !btn.classList.contains('lt-show')) return;
-      // 自动这条路按面板开关决定要不要亮框（默认不亮：暂停一下就闪一片蓝很烦）
-      runRecognize({ showHint: SHOW_HINT });
+      // 自动这条路按面板开关决定要不要亮框（默认不亮：暂停一下就闪一片蓝很烦），且 0 行时静默结束
+      runRecognize({ showHint: SHOW_HINT, auto: true });
     }, 600);
   }
 
