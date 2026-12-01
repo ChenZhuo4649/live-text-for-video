@@ -32,7 +32,7 @@ Ce projet transpose cette expérience dans Chrome grâce à une **extension Chro
 |---|---|
 | Système | **macOS 13 ou supérieur** (les versions antérieures n'ont pas la détection automatique de langue) |
 | Processeur | Apple Silicon ou Intel (le backend est un Universal Binary) |
-| Navigateur | Chrome / Edge / Brave / Vivaldi / Opera (moteur Chromium) |
+| Navigateur | Chrome / Edge / Brave / Arc / Vivaldi / Opera (moteur Chromium) |
 | Pour compiler le backend | Command Line Tools : `xcode-select --install` |
 
 > **Windows / Linux ne fonctionneront pas** — le moteur est exclusif à macOS.
@@ -76,13 +76,13 @@ hmigekegioajglfmifdfofilgigpbcah
 
 ## Utilisation
 
-1. Ouvrez n'importe quelle page vidéo (YouTube, etc.)
+1. Ouvrez n'importe quelle page vidéo (y compris les lecteurs intégrés en `<iframe>` ou Shadow DOM)
 2. **Mettez en pause**
 3. Une petite icône ronde apparaît en **bas à droite de la vidéo**
-4. **Cliquez dessus**
-5. Attendez environ 0,5 à 1 s — le texte devient sélectionnable et **un fond bleu clair clignote brièvement** pour vous montrer où il se trouve
-6. **Sélectionnez à la souris → `Cmd+C`**
-7. **Cliquez à nouveau sur l'icône** pour tout masquer
+4. **Cliquez dessus** (ou appuyez sur **`Option+Shift+L`** à tout moment — met en pause et extrait le texte sans bouger la souris, pour ne pas faire apparaître la barre de contrôle)
+5. Attendez ~0,2–0,5 s (connexion chaude ; premier lancement ~0,5–1 s) — le texte horizontal ou vertical devient sélectionnable et **un fond bleu clair clignote brièvement**
+6. **Sélectionnez à la souris → `Cmd+C`** (affiche une discrète notification de copie)
+7. **Cliquez à nouveau sur l'icône** ou appuyez sur **`Esc`** pour masquer (le premier `Esc` annule la sélection, le second ferme la couche)
 
 ---
 
@@ -90,10 +90,9 @@ hmigekegioajglfmifdfofilgigpbcah
 
 ![extension panel](docs/popup.png)
 
-Cliquez sur l'icône de l'extension et cochez **« Reconnaître à la pause »** —
-le texte apparaît alors dès la mise en pause, sans cliquer sur le bouton.
+Cliquez sur l'icône de l'extension pour vérifier l'**état en direct du moteur Vision local** et le raccourci (`chrome://extensions/shortcuts`), ou cocher **« Reconnaître à la pause »**. Le panneau s'adapte au mode sombre et changer de langue en pause actualise automatiquement la couche active.
 
-En contrepartie, chaque pause lance une reconnaissance (≈ 0,5–1 s), donc c'est **désactivé par défaut**.
+En contrepartie, chaque pause lance une reconnaissance (≈ 0,2–0,6 s), donc c'est **désactivé par défaut**.
 
 ## Qualité de reconnaissance (mesurée)
 

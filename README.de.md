@@ -32,7 +32,7 @@ Dieses Projekt bringt das Safari-Erlebnis per **Chrome-Erweiterung + kleinem lok
 |---|---|
 | System | **macOS 13 oder neuer** (ältere Versionen haben keine automatische Spracherkennung) |
 | CPU | Apple Silicon oder Intel (das Backend ist ein Universal Binary) |
-| Browser | Chrome / Edge / Brave / Vivaldi / Opera (Chromium-Basis) |
+| Browser | Chrome / Edge / Brave / Arc / Vivaldi / Opera (Chromium-Basis) |
 | Zum Kompilieren des Backends | Command Line Tools: `xcode-select --install` |
 
 > **Windows / Linux funktionieren nicht** — die Engine ist macOS-exklusiv.
@@ -76,13 +76,13 @@ hmigekegioajglfmifdfofilgigpbcah
 
 ## Verwendung
 
-1. Eine beliebige Videoseite öffnen
+1. Eine beliebige Videoseite öffnen (inkl. eingebetteter `<iframe>`- und Shadow-DOM-Player)
 2. **Pausieren**
 3. Unten rechts im Video erscheint ein **kleines rundes Symbol**
-4. **Darauf klicken**
-5. Nach etwa 0,5–1 s wird der Text auswählbar und **blinkt kurz hellblau auf**, damit Sie sehen, wo Text liegt
-6. **Mit der Maus markieren → `Cmd+C`**
-7. **Erneut auf das Symbol klicken**, um alles auszublenden
+4. **Darauf klicken** (oder jederzeit **`Option+Shift+L`** drücken — pausiert auch während der Wiedergabe und erkennt Text ohne Mausbewegung, sodass die Steuerleiste ausgeblendet bleibt)
+5. Nach ca. 0,2–0,5 s (warme Verbindung; Erststart ca. 0,5–1 s) wird horizontaler wie vertikaler Text auswählbar und **blinkt kurz hellblau auf**
+6. **Mit der Maus markieren → `Cmd+C`** (zeigt einen kurzen Kopier-Hinweis)
+7. **Erneut auf das Symbol klicken** oder **`Esc`** drücken (erstes `Esc` hebt die Auswahl auf, zweites schließt die Ebene)
 
 ---
 
@@ -90,10 +90,9 @@ hmigekegioajglfmifdfofilgigpbcah
 
 ![extension panel](docs/popup.png)
 
-Klicken Sie auf das Erweiterungssymbol und aktivieren Sie **„Beim Pausieren erkennen"** —
-danach erscheint der Text sofort beim Pausieren, ohne auf das Symbol zu klicken.
+Das Erweiterungssymbol zeigt den **Live-Status der lokalen Vision-Engine** sowie das Tastenkürzel (`chrome://extensions/shortcuts`), unterstützt den Dunkelmodus und erlaubt **„Beim Pausieren erkennen"**. Ein Sprachwechsel im Pause-Zustand erkennt den aktuellen Frame sofort neu.
 
-Der Preis dafür: Jedes Pausieren startet eine Erkennung (ca. 0,5–1 s) — daher **standardmäßig aus**.
+Der Preis dafür: Jedes Pausieren startet eine Erkennung (ca. 0,2–0,6 s) — daher **standardmäßig aus**.
 
 ## Erkennungsqualität (gemessen)
 

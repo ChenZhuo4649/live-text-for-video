@@ -32,7 +32,7 @@ Este proyecto lleva esa experiencia a Chrome con una **extensión de Chrome + un
 |---|---|
 | Sistema | **macOS 13 o superior** (las versiones anteriores no tienen detección automática de idioma) |
 | CPU | Apple Silicon o Intel (el backend es un Universal Binary) |
-| Navegador | Chrome / Edge / Brave / Vivaldi / Opera (basados en Chromium) |
+| Navegador | Chrome / Edge / Brave / Arc / Vivaldi / Opera (basados en Chromium) |
 | Para compilar el backend | Command Line Tools: `xcode-select --install` |
 
 > **Windows / Linux no funcionan** — el motor es exclusivo de macOS.
@@ -76,13 +76,13 @@ hmigekegioajglfmifdfofilgigpbcah
 
 ## Uso
 
-1. Abre cualquier página con vídeo
+1. Abre cualquier página con vídeo (incluidos reproductores en `<iframe>` y Shadow DOM)
 2. **Pausa**
 3. Aparece un **pequeño icono redondo abajo a la derecha del vídeo**
-4. **Haz clic en él**
-5. Espera de 0,5 a 1 s — el texto se vuelve seleccionable y **parpadea brevemente con fondo azul claro** para indicar dónde hay texto
-6. **Selecciona arrastrando → `Cmd+C`**
-7. **Haz clic otra vez en el icono** para ocultarlo
+4. **Haz clic en él** (o pulsa **`Option+Shift+L`** en cualquier momento — pausa el vídeo y extrae el texto sin mover el ratón, evitando que la barra de controles tape los subtítulos)
+5. Espera ~0,2–0,5 s (en caliente; primer uso ~0,5–1 s) — el texto horizontal o vertical se vuelve seleccionable y **parpadea brevemente con fondo azul claro**
+6. **Selecciona arrastrando → `Cmd+C`** (muestra un aviso breve de copiado)
+7. **Haz clic otra vez en el icono** o pulsa **`Esc`** para ocultarlo (el primer `Esc` limpia la selección y el segundo cierra la capa)
 
 ---
 
@@ -90,10 +90,9 @@ hmigekegioajglfmifdfofilgigpbcah
 
 ![extension panel](docs/popup.png)
 
-Haz clic en el icono de la extensión y marca **«Reconocer al pausar»** —
-así el texto aparece en cuanto pausas, sin pulsar el icono.
+Haz clic en el icono de la extensión para ver el **estado en vivo del motor Vision local** y el atajo (`chrome://extensions/shortcuts`), o activar **«Reconocer al pausar»**. El panel se adapta al modo oscuro y cambiar de idioma en pausa actualiza la capa automáticamente.
 
-A cambio, cada pausa ejecuta un reconocimiento (≈0,5–1 s), por eso está **desactivado por defecto**.
+A cambio, cada pausa ejecuta un reconocimiento (≈0,2–0,6 s), por eso está **desactivado por defecto**.
 
 ## Calidad de reconocimiento (medida)
 

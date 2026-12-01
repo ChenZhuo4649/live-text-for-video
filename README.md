@@ -30,7 +30,7 @@ This project brings the Safari experience to Chrome with a **Chrome extension + 
 |---|---|
 | OS | **macOS 13 or later** (earlier versions lack the "auto language detection" capability) |
 | CPU | Apple Silicon or Intel (the backend is a Universal Binary) |
-| Browser | Chrome / Edge / Brave / Vivaldi / Opera (Chromium-based) |
+| Browser | Chrome / Edge / Brave / Arc / Vivaldi / Opera (Chromium-based) |
 | To compile the backend | Command Line Tools: `xcode-select --install` |
 
 > **Windows / Linux won't work** — the engine is macOS-exclusive.
@@ -77,13 +77,13 @@ If the shown ID differs, **remove the extension and load it again**.
 
 ## Usage
 
-1. Open any video page (YouTube, Bilibili, anywhere)
+1. Open any video page (YouTube, Bilibili, embedded `<iframe>` or Shadow DOM players, anywhere)
 2. **Pause**
 3. A small round badge appears in the **bottom-right corner of the video**
-4. **Click it**
-5. Wait ~0.5–1s — the on-screen text becomes selectable, and briefly **flashes a light blue background** to show you where the text is
-6. **Drag to select → `Cmd+C`**
-7. **Click the badge again** to dismiss; the video goes back to being clean
+4. **Click it** (or press **`Option+Shift+L`** anytime — even while playing, it pauses and extracts text without moving the mouse, keeping the player's control bar hidden)
+5. Wait ~0.2–0.5s (after warm-up; first run ~0.5–1s) — the on-screen text becomes selectable (horizontal and vertical text both supported) and briefly **flashes a light blue background** to show you where the text is
+6. **Drag to select → `Cmd+C`** (shows a subtle "copied" toast)
+7. **Click the badge again** or press **`Esc`** to dismiss (if text is selected, the first `Esc` clears the selection and the second dismisses the layer)
 
 Hovering over a text block re-highlights it, so you can find it again.
 
@@ -93,10 +93,9 @@ Hovering over a text block re-highlights it, so you can find it again.
 
 ![extension panel](docs/popup.png)
 
-Click the extension icon and tick **"Pause to recognize"** — after that the text appears as
-soon as you pause, with no need to click the badge.
+Click the extension icon to check the **live local Vision engine status**, view/customize the shortcut (`chrome://extensions/shortcuts`), or tick **"Pause to recognize"** — after that the text appears as soon as you pause, with no need to click the badge. The panel also adapts to system dark mode, and switching the language while paused immediately re-recognizes the active frame.
 
-The trade-off: every pause runs one recognition pass (~0.5–1s), so it is **off by default**.
+The trade-off: every pause runs one recognition pass (~0.2–0.6s), so it is **off by default**.
 
 ## Recognition quality (measured)
 
@@ -107,7 +106,7 @@ The trade-off: every pause runs one recognition pass (~0.5–1s), so it is **off
 | Dense terminal text | ✅ 72% of 128 lines scored perfect |
 | Low-contrast grey text | ❌ Fails — but confidence drops to 0.3, so you can tell which results to distrust |
 
-Timing: **0.5–1s** for typical frames; ~**1.1s** for a dense terminal screen.
+Timing: **~0.2–0.5s** for typical frames via the warm persistent helper (auto-exits after 45s idle); ~**0.5–1s** on cold start or dense terminal screens.
 
 ---
 
@@ -134,7 +133,7 @@ Three specific adaptations were made for this:
 |---|---|
 | `color: #fff` + `-webkit-text-fill-color: transparent` | Dictionary extensions may use `color` to decide whether text is "visible body text"; a direct `transparent` can get skipped. This way the color is white and only the fill is transparent — visually identical (invisible), but friendlier to that check |
 | **Two-step width calibration** (adaptive font size + letter-spacing) | Dictionaries map "mouse coordinate → character index". If the rendered width doesn't match the on-screen width, the character index **drifts cumulatively** — the symptom is "words near the start of a line are accurate, and it gets worse toward the end" |
-| **Half-width spaces → full-width** in CJK text | OCR often returns half-width spaces (about 1/4 the width of full-width), which shifts everything after the space |
+| **Half-width spaces → full-width** between CJK characters | OCR often returns half-width spaces (about 1/4 the width of full-width), which shifts following characters; only spaces between two CJK characters are widened so mixed English/code spacing stays intact when copied |
 
 **How the two-step calibration works**:
 
@@ -179,7 +178,7 @@ Two details worth knowing:
 
 | Limitation | Notes |
 |---|---|
-| Player UI gets recognized too | We capture **composited screen pixels**, so progress bars and button labels get picked up. Safari doesn't have this problem (it uses the video frame itself) |
+| Player UI gets recognized too | We capture **composited screen pixels**, so visible progress bars and button labels can get picked up (tip: triggering with `Option+Shift+L` avoids hovering the mouse so the control bar stays hidden). Safari doesn't have this problem (it uses the video frame itself) |
 | DRM content won't work | Netflix and similar yield black frames |
 | Rare one-character lookup drift | Kanji / kana / digits / punctuation have inherently different widths and can't be perfectly aligned |
 | Developer mode prompt | Chrome shows "Disable developer mode extensions" on cold start — a routine notice that doesn't affect functionality |
@@ -254,7 +253,7 @@ live-text-for-video/
 | Changed | To apply |
 |---|---|
 | js / css / html under `extension/` | Click **reload** for the extension on `chrome://extensions`, then reload the video page |
-| Swift source under `host/` | Re-run `./build.sh` — **no browser restart needed** (the backend process is spawned fresh on every call) |
+| Swift source under `host/` | Re-run `./build.sh` (or `./install.sh`, which detects newer source automatically) — **no browser restart needed** (click reload on `chrome://extensions` or wait 45s for the idle helper to exit) |
 | The registration manifest itself | Re-run `./install.sh`; if it still doesn't take, restart the browser (the manifest is cached) |
 
 ### Using the backend standalone (without a browser)
