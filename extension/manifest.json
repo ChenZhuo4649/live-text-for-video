@@ -22,6 +22,15 @@
       "32": "icons/icon-32.png"
     }
   },
+  "commands": {
+    "toggle-livetext": {
+      "suggested_key": {
+        "default": "Alt+Shift+L",
+        "mac": "Alt+Shift+L"
+      },
+      "description": "提取当前视频画面文字（实况文本）"
+    }
+  },
   "content_scripts": [
     {
       "matches": [
@@ -34,7 +43,7 @@
         "content.css"
       ],
       "run_at": "document_idle",
-      "all_frames": false
+      "all_frames": true
     }
   ],
   "minimum_chrome_version": "120",

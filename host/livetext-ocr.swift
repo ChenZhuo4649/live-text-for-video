@@ -15,20 +15,39 @@ import Vision
 import Darwin
 import os
 
-// 进程一启动就留痕：哪怕后面崩了，也能确认浏览器到底有没有把它拉起来、传了什么参数。
-// 这里刻意不引入 AppKit —— 后台进程去连 WindowServer 是没必要的负担。
-func trace(_ s: String) {
-    let p = (NSHomeDirectory() as NSString)
-        .appendingPathComponent("Library/Logs/livetext-trace.log")
+// 浏览器意外关闭管道时不要触发 SIGPIPE 崩溃报告
+signal(SIGPIPE, SIG_IGN)
+
+// 调试日志：双通道 ① 系统日志（`log show`）② ~/Library/Logs/livetext-host.log（带 256KB 自动轮转）。
+// 不再往二进制同目录写 stdio.log，避免污染工作目录和无限膨胀。
+let hostLogger = Logger(subsystem: "com.livetext.videoocr", category: "host")
+let hostLogPath: String = (NSHomeDirectory() as NSString)
+    .appendingPathComponent("Library/Logs/livetext-host.log")
+let maxLogBytes: UInt64 = 256 * 1024
+
+func appendBoundedLog(_ s: String) {
     let line = "[\(Date())] \(s)\n"
-    guard let d = line.data(using: .utf8) else { return }
-    if let fh = FileHandle(forWritingAtPath: p) {
+    guard let data = line.data(using: .utf8) else { return }
+    let fm = FileManager.default
+    if let attrs = try? fm.attributesOfItem(atPath: hostLogPath),
+       let size = attrs[.size] as? UInt64,
+       size > maxLogBytes {
+        let oldPath = hostLogPath + ".old"
+        try? fm.removeItem(atPath: oldPath)
+        try? fm.moveItem(atPath: hostLogPath, toPath: oldPath)
+    }
+    if let fh = FileHandle(forWritingAtPath: hostLogPath) {
         fh.seekToEndOfFile()
-        fh.write(d)
+        fh.write(data)
         try? fh.close()
     } else {
-        try? d.write(to: URL(fileURLWithPath: p))
+        try? data.write(to: URL(fileURLWithPath: hostLogPath))
     }
+}
+
+func trace(_ s: String) {
+    hostLogger.log("\(s, privacy: .public)")
+    appendBoundedLog(s)
 }
 
 trace("① 进程启动 pid=\(ProcessInfo.processInfo.processIdentifier) argv=\(CommandLine.arguments)")
@@ -195,16 +214,37 @@ func cgImageFromData(_ data: Data) -> CGImage? {
     return CGImageSourceCreateImageAtIndex(src, 0, nil)
 }
 
-/// 从 stdin 精确读 count 字节；EOF 或出错返回 nil
+/// 从 stdin 精确读 count 字节；遇到 EINTR 自动重试，EOF 或出错返回 nil
 func readExact(_ count: Int) -> Data? {
     var buf = [UInt8](repeating: 0, count: count)
     var got = 0
     while got < count {
         let n = read(STDIN_FILENO, &buf[got], count - got)
-        if n <= 0 { return nil }
+        if n < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        if n == 0 { return nil }
         got += n
     }
     return Data(buf)
+}
+
+func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+    return data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return true }
+        var sent = 0
+        while sent < data.count {
+            let n = write(fd, base.advanced(by: sent), data.count - sent)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            sent += n
+        }
+        return true
+    }
 }
 
 func readMessage() -> [String: Any]? {
@@ -217,60 +257,41 @@ func readMessage() -> [String: Any]? {
     return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
 }
 
-func sendMessage(_ obj: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-    var len = UInt32(data.count)
-    FileHandle.standardOutput.write(Data(bytes: &len, count: 4))
-    FileHandle.standardOutput.write(data)
+@discardableResult
+func sendMessage(_ obj: [String: Any]) -> Bool {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return false }
+    var len = UInt32(data.count).littleEndian
+    let header = Data(bytes: &len, count: 4)
+    return writeAll(STDOUT_FILENO, header) && writeAll(STDOUT_FILENO, data)
 }
-
-// 调试日志：确认 host 有没有被浏览器启动、有没有收到消息。
-// 双通道：① 系统日志（不依赖文件权限，用 `log show` 读）② 二进制同目录 + ~/Library/Logs
-let hostLogger = Logger(subsystem: "com.livetext.videoocr", category: "host")
-
-let debugLogPath: String = {
-    let exe = CommandLine.arguments[0]
-    let dir = (exe as NSString).deletingLastPathComponent
-    return (dir as NSString).appendingPathComponent("stdio.log")
-}()
 
 func dbg(_ s: String) {
     hostLogger.log("\(s, privacy: .public)")
-
-    let line = "[\(Date())] \(s)\n"
-    guard let data = line.data(using: .utf8) else { return }
-    let home = NSHomeDirectory() as NSString
-    let targets = [
-        debugLogPath,
-        home.appendingPathComponent("Library/Logs/livetext-host.log"),
-    ]
-    for p in targets {
-        if let fh = FileHandle(forWritingAtPath: p) {
-            fh.seekToEndOfFile()
-            fh.write(data)
-            try? fh.close()
-        } else {
-            try? data.write(to: URL(fileURLWithPath: p))
-        }
-    }
+    appendBoundedLog(s)
 }
 
 func runStdioMode() {
     dbg("stdio 模式启动 pid=\(ProcessInfo.processInfo.processIdentifier)")
 
     while let msg = readMessage() {
-        let langs = (msg["langs"] as? [String]) ?? ["zh-Hans", "en-US"]
+        if (msg["ping"] as? Bool) == true {
+            if !sendMessage(["ok": true, "pong": true]) { break }
+            continue
+        }
+
+        let rawLangs = msg["langs"] as? [String]
+        let langs = (rawLangs?.isEmpty == false) ? rawLangs! : ["auto"]
         dbg("收到消息 langs=\(langs)")
 
         guard let b64 = msg["png"] as? String,
               let pngData = Data(base64Encoded: b64),
               let cg = cgImageFromData(pngData) else {
             dbg("图片解码失败")
-            sendMessage(["ok": false, "error": "缺少 png 字段，或图片解码失败"])
+            if !sendMessage(["ok": false, "error": "缺少 png 字段，或图片解码失败"]) { break }
             continue
         }
 
-        trace("收到图片 \(pngData.count) 字节 \(cg.width)x\(cg.height)")
+        dbg("收到图片 \(pngData.count) 字节 \(cg.width)x\(cg.height)")
 
         let t0 = Date()
         let (lines, ocrErr) = runOCR(cg, langs: langs, fast: false)
@@ -281,13 +302,13 @@ func runStdioMode() {
         //    —— 用户会以为是自己截的那帧没字，其实是 Vision 根本没跑成功。
         if let e = ocrErr {
             dbg("Vision 失败: \(e)")
-            sendMessage(["ok": false, "elapsed_ms": ms, "error": e])
+            if !sendMessage(["ok": false, "elapsed_ms": ms, "error": e]) { break }
             continue
         }
 
         dbg("识别完成 \(lines.count) 行 \(ms)ms")
 
-        sendMessage([
+        let ok = sendMessage([
             "ok": true,
             "elapsed_ms": ms,
             "count": lines.count,
@@ -296,10 +317,14 @@ func runStdioMode() {
                  "w": $0.w, "h": $0.h, "conf": $0.conf] as [String: Any]
             }
         ])
+        if !ok {
+            dbg("stdout 写入失败（浏览器已断开）")
+            break
+        }
         dbg("已回复")
     }
 
-    dbg("stdin EOF 或读取失败，退出")
+    dbg("stdin EOF 或连接关闭，退出")
 }
 
 // MARK: - 参数
@@ -342,27 +367,16 @@ func usage() {
 let args = Array(CommandLine.arguments.dropFirst())
 trace("② 解析参数 count=\(args.count) args=\(args)")
 
-let knownCommands: Set<String> = ["draw", "langs", "-h", "--help", "help"]
-
-// 没有参数 → 浏览器拉起的 Native Messaging 模式
-if args.isEmpty {
-    trace("③ 无参数，进入 stdio 模式")
+// 浏览器拉起的 Native Messaging 模式：无参数，或 Chrome 传入 chrome-extension://<id>/ / --parent-window=...
+if args.isEmpty
+    || args[0].hasPrefix("chrome-extension://")
+    || args[0].hasPrefix("--parent-window") {
+    trace("③ 浏览器拉起，进入 stdio 模式")
     runStdioMode()
     exit(0)
 }
 
 let cmd = args[0]
-let cmdIsExistingFile = FileManager.default.fileExists(
-    atPath: (cmd as NSString).expandingTildeInPath
-)
-
-// 参数既不是已知命令、也不是真实存在的图片 → 判定为浏览器拉起的模式。
-// 这样即使浏览器额外塞了参数，也不会被误当成图片路径而直接退出。
-if !knownCommands.contains(cmd) && !cmdIsExistingFile {
-    trace("③ 参数无法识别（\(cmd)），转入 stdio 模式")
-    runStdioMode()
-    exit(0)
-}
 
 trace("③ 作为命令行工具运行，cmd=\(cmd)")
 

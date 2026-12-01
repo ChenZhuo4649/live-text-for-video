@@ -13,7 +13,36 @@
   h1 {
     font-size: 13px;
     font-weight: 500;
+    margin: 0 0 6px;
+  }
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #767676;
     margin: 0 0 9px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid #ececec;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #a0a0a8;
+    flex: 0 0 auto;
+  }
+  .status.ok { color: #1b7f3b; }
+  .status.ok .status-dot { background: #28a745; }
+  .status.err { color: #d72a22; }
+  .status.err .status-dot { background: #ff3b30; }
+  kbd {
+    font: 10px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+    padding: 1px 4px;
+    border-radius: 3px;
+    border: 1px solid #d4d4d8;
+    background: #f4f4f5;
+    color: #3f3f46;
   }
   label {
     display: flex;
@@ -40,9 +69,38 @@
     font-size: 11px;
     line-height: 1.6;
   }
+  label.disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  @media (prefers-color-scheme: dark) {
+    body {
+      background: #1e1e20;
+      color: #f2f2f5;
+    }
+    .status {
+      color: #a0a0a8;
+      border-bottom-color: #343438;
+    }
+    .status.ok { color: #4cd964; }
+    .status.err { color: #ff6961; }
+    kbd {
+      border-color: #48484d;
+      background: #2c2c30;
+      color: #e4e4e7;
+    }
+    .section,
+    .hint {
+      border-top-color: #343438;
+    }
+    .hint {
+      color: #a0a0a8;
+    }
+  }
 </style>
 
 <h1>画面文字识别</h1>
+<div id="host-status" class="status"><span class="status-dot"></span><span id="host-status-text">正在检测本机 Vision 引擎…</span></div>
 
 <label><input type="radio" name="lang" value="auto">自动检测（推荐）</label>
 <label><input type="radio" name="lang" value="zh-Hans,en-US">中文 + 英文</label>
@@ -50,15 +108,17 @@
 
 <div class="section">
   <label><input type="checkbox" id="auto">暂停时自动识别</label>
-  <label><input type="checkbox" id="hint">自动识别时也高亮文字</label>
+  <label id="hint-label"><input type="checkbox" id="hint">自动识别时也高亮文字</label>
 </div>
 
 <div class="hint">
+  快捷键 <kbd id="shortcut-key">⌥⇧L</kbd> 可直接暂停并提取文字（可在扩展快捷键页自定义），按 <kbd>Esc</kbd> 收起。
+  <br><br>
   默认自动判断语言，中英日都能认。<br>
   手动指定会更快，但中日语言包互斥，一次只能用一种。
   <br><br>
   勾上「暂停时自动识别」后，视频一暂停就自动出字，不用点右下角小标。
-  代价是每次暂停都会跑一次识别（约 0.5~1 秒）。
+  代价是每次暂停都会跑一次识别（约 0.2~0.6 秒）。
   <br><br>
   「自动识别时也高亮文字」只影响上面那条自动识别；手动点右下角小标时<b>始终</b>会亮框，
   不受这个开关影响 —— 那是你主动要看文字位置。

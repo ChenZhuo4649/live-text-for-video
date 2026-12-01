@@ -54,7 +54,9 @@ step "准备 OCR 后端"
 
 need_build=1
 if [ -x "$HOST_BIN" ]; then
-  if "$HOST_BIN" --help >/dev/null 2>&1; then
+  if [ "$HOST_DIR/livetext-ocr.swift" -nt "$HOST_BIN" ]; then
+    warn "源码比现有后端更新，将重新编译"
+  elif "$HOST_BIN" --help >/dev/null 2>&1; then
     ok "已存在可用后端，跳过编译"
     need_build=0
   else
@@ -99,17 +101,31 @@ PYEOF
 )"
 
 registered=0
+# Chrome / Chromium / 通用目录始终注册；其他浏览器仅在检测到对应数据目录存在时写入，避免凭空建目录
 for d in \
   "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts" \
   "$HOME/Library/Application Support/Chromium/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/Microsoft Edge/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/Vivaldi/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/com.operasoftware.Opera/NativeMessagingHosts"
+  "$HOME/Library/Application Support/NativeMessagingHosts"
 do
   if mkdir -p "$d" 2>/dev/null && printf '%s\n' "$MANIFEST_CONTENT" > "$d/$HOST_NAME.json" 2>/dev/null; then
     registered=$((registered + 1))
+  fi
+done
+
+for base in \
+  "$HOME/Library/Application Support/Google/Chrome Beta" \
+  "$HOME/Library/Application Support/Google/Chrome Canary" \
+  "$HOME/Library/Application Support/Arc/User Data" \
+  "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" \
+  "$HOME/Library/Application Support/Microsoft Edge" \
+  "$HOME/Library/Application Support/Vivaldi" \
+  "$HOME/Library/Application Support/com.operasoftware.Opera"
+do
+  if [ -d "$base" ]; then
+    d="$base/NativeMessagingHosts"
+    if mkdir -p "$d" 2>/dev/null && printf '%s\n' "$MANIFEST_CONTENT" > "$d/$HOST_NAME.json" 2>/dev/null; then
+      registered=$((registered + 1))
+    fi
   fi
 done
 

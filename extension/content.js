@@ -13,6 +13,8 @@
   const GAP_RIGHT = 20;
   const GAP_BOTTOM = 46;
   const MIN_CONF = 0; // 置信度过滤阈值，0 表示不过滤
+  const DEFAULT_BTN_TITLE = '提取画面文字（实况文本）';
+  const MAX_OCR_EDGE_PX = 2560; // 高分屏抓帧上限，防止 4K/5K 截图阻塞编码和传输
   // 默认交给 Vision 自动检测语言 —— 最接近 Safari 实况文本的行为。
   // 实测同一张日文画面：['zh-Hans','en-US'] 只出 11 行，['auto'] 出 44 行。
   // （中日语言包互斥，手动指定时一次只能用一种，所以默认自动判断更稳）
@@ -43,9 +45,25 @@
       if (area !== 'sync') return;
       if (changes.langs && Array.isArray(changes.langs.newValue)) {
         LANGS = changes.langs.newValue;
+        // 切换识别语言时，若当前正停在已识别的暂停画面，直接用新语言刷新文字层，免去手动二次点击
+        if (state === 'active') {
+          const canRerun =
+            !document.hidden &&
+            isUsable(activeVideo) &&
+            activeVideo.paused &&
+            btn &&
+            btn.classList.contains('lt-show');
+          clearLayer();
+          if (canRerun) {
+            runRecognize({ showHint: true });
+          }
+        }
       }
       if (changes.autoRecognize) {
         AUTO_ON_PAUSE = !!changes.autoRecognize.newValue;
+        if (AUTO_ON_PAUSE && wantBtn && state === 'idle' && isUsable(activeVideo) && activeVideo.paused) {
+          scheduleAutoRecognize(activeVideo);
+        }
       }
       if (changes.showHint) {
         SHOW_HINT = !!changes.showHint.newValue;
@@ -74,6 +92,8 @@
     '">';
 
   let btn = null;
+  let toastEl = null;
+  let toastTimer = null;
   let layer = null;
   let layerVideo = null; // 这层文字是为哪个视频生成的（见 dropStaleLayer）
   let state = 'idle'; // idle | busy | active
@@ -81,6 +101,8 @@
   let lastCropStats = null; // 最近一次裁剪图的「体检结果」（亮度等），出错时一起打出来
   let resizeObserver = null; // 观察视频元素尺寸变化（全屏 / 播放器缩放）
   let wantBtn = false; // 小标「应不应该显示」（与「当前能不能挂上去」区分开，见 syncBtnMount）
+  let errorTimer = null; // 错误红点自动消失的定时器，避免连续出错时互相覆盖
+  let shortcutPendingVideo = null; // 快捷键在播放态触发暂停时，等待 pause 事件落定后再识别，避免竞态
 
   // 识别任务是**异步**的，中途主视频可能换人、同一个视频也可能「播放→再暂停」重启一轮。
   // 所以给它一套令牌：
@@ -164,8 +186,24 @@
   //    加这条比例阈值，「大部分已经不在视口里」的视频就不会再被认为是主视频。
   const MIN_VISIBLE_RATIO = 0.5;
 
+  // 穿透开放 Shadow DOM 判断 ancestor 是否包含 target（原生 contains 无法跨 ShadowRoot）
+  function containsDeep(ancestor, target) {
+    if (!ancestor || !target) return false;
+    for (
+      let el = target;
+      el;
+      el = el.parentElement || (el.parentNode && el.parentNode.host) || null
+    ) {
+      if (el === ancestor) return true;
+    }
+    return false;
+  }
+
   function isMainVideo(v) {
     if (!isUsable(v)) return false;
+    // 若页面处于全屏态，全屏元素之外的视频完全被 top layer 遮挡，绝不能判为主视频
+    const fs = document.fullscreenElement || document.webkitFullscreenElement || null;
+    if (fs && !containsDeep(fs, v)) return false;
     const r = v.getBoundingClientRect();
     if (r.width * r.height < MIN_MAIN_VIDEO_AREA) return false;
     const visW = Math.min(r.right, window.innerWidth) - Math.max(r.left, 0);
@@ -233,31 +271,25 @@
   }
 
   /**
-   * 视频**实际可见画面**的矩形（视口坐标）。
-   *
-   * ⚠️ 旧实现只按「object-fit: contain + 居中」这一个假设算。真实播放器未必如此 ——
-   *    实测 YouTube 的主 <video> 就是 `object-fit: cover`（这不是特例，是大站常态）。
-   *    元素宽高比和视频本身不一致时：
-   *      contain → 画面缩放后居中，四周留黑边
-   *      cover   → 画面**铺满元素，并把多余部分裁掉**
-   *    两者可见区域完全不同。按旧公式算会同时犯两个错：
-   *      ① 截图裁的区域不对（可能裁到黑边、也可能少裁一块）
-   *      ② 文字层跟着错位，所有可选文字整体偏移
+   * 视频**实际可见画面**的未裁剪矩形（视口坐标，不含视口裁切）。
    *
    * 这里按 CSS Images Level 3 的规矩完整算一遍：
    *   ① 由 object-fit 定「内容渲染尺寸」
    *   ② 由 object-position 定它落在元素内容盒的哪个位置
-   *   ③ 超出元素盒的部分会被裁掉 ⇒ 可见区 = 内容框 ∩ 元素内容盒
-   *   ④ 最后再和视口求交（见 clipToViewport）——
-   *      因为截图只截得到视口内的像素，「能拿去 OCR 的画面」就是这个交集。
+   *   ③ 超出元素盒的部分会被裁掉 ⇒ 画面区 = 内容框 ∩ 元素内容盒
+   *
+   * 拆出 rawFrameRect 的原因：
+   *   - 截图时只能截视口内像素，需要再与视口求交（见 frameRect）
+   *   - 滚动时视频顶部只露出/滚出几像素，未裁剪画面的宽高比其实完全没变 ——
+   *     用 rawFrameRect 做重定位与宽高比校验，才不会一滚 10px 就把文字层误杀。
    */
-  function frameRect(v) {
+  function rawFrameRect(v) {
     const rx = v.getBoundingClientRect();
     const vw = v.videoWidth;
     const vh = v.videoHeight;
     const box = contentBoxRect(v, rx);
     if (!vw || !vh || box.w <= 0 || box.h <= 0) {
-      return clipToViewport({ x: rx.left, y: rx.top, w: rx.width, h: rx.height });
+      return { x: rx.left, y: rx.top, w: rx.width, h: rx.height };
     }
 
     const cs = getComputedStyle(v);
@@ -293,21 +325,197 @@
     const x = box.x + positionOffset(posX, box.w - cw);
     const y = box.y + positionOffset(posY, box.h - ch);
 
-    // ③ 超出部分会被裁掉 ⇒ 真正看得见的是两者相交
+    // ③ 超出元素内容盒的部分会被裁掉 ⇒ 真正渲染出的画面区是两者相交
     const l = Math.max(x, box.x);
     const t = Math.max(y, box.y);
     const r = Math.min(x + cw, box.x + box.w);
     const b = Math.min(y + ch, box.y + box.h);
-    // ④ 再和视口求交：截图截不到视口外的东西，坐标也必须是视口内的
-    return clipToViewport({
+    return {
       x: l,
       y: t,
       w: Math.max(0, r - l),
       h: Math.max(0, b - t),
+    };
+  }
+
+  /** 视频在**当前视口内**实际可见的矩形（供截图裁剪与小标定位使用）。 */
+  function frameRect(v) {
+    return clipToViewport(rawFrameRect(v));
+  }
+
+  // ---------- 跨 frame 坐标换算（支持同源及跨源嵌套 <iframe> 播放器） ----------
+
+  function findIframeBySource(srcWin, root = document) {
+    const frames = root.querySelectorAll('iframe');
+    for (let i = 0; i < frames.length; i++) {
+      if (frames[i].contentWindow === srcWin) return frames[i];
+    }
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) {
+        const hit = findIframeBySource(srcWin, all[i].shadowRoot);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  let offsetReqSeq = 0;
+  const pendingOffsetReqs = new Map();
+
+  window.addEventListener('message', (ev) => {
+    const d = ev.data;
+    if (!d || typeof d !== 'object') return;
+
+    // 子 frame 收到父 frame 回传的顶层偏移
+    if (d.__ltOffsetRes && pendingOffsetReqs.has(d.__ltOffsetRes)) {
+      const cb = pendingOffsetReqs.get(d.__ltOffsetRes);
+      pendingOffsetReqs.delete(d.__ltOffsetRes);
+      cb(d);
+      return;
+    }
+
+    // 父 frame 响应子 frame 的顶层偏移查询
+    if (d.__ltOffsetReq && ev.source && ev.source !== window) {
+      const iframe = findIframeBySource(ev.source);
+      if (!iframe) return;
+      const box = contentBoxRect(iframe, iframe.getBoundingClientRect());
+      getFrameOffsetToTop().then((parentInfo) => {
+        if (!parentInfo.ok) {
+          ev.source.postMessage({ __ltOffsetRes: d.__ltOffsetReq, ok: false }, '*');
+          return;
+        }
+        const ox = parentInfo.ox + box.x;
+        const oy = parentInfo.oy + box.y;
+        // 将父级的视口裁切范围继续与本 iframe 边界求交
+        const clipL = Math.max(parentInfo.clipL, ox);
+        const clipT = Math.max(parentInfo.clipT, oy);
+        const clipR = Math.min(parentInfo.clipR, ox + box.w);
+        const clipB = Math.min(parentInfo.clipB, oy + box.h);
+        ev.source.postMessage(
+          { __ltOffsetRes: d.__ltOffsetReq, ok: true, ox, oy, clipL, clipT, clipR, clipB },
+          '*'
+        );
+      });
+    }
+  });
+
+  function getFrameOffsetToTop() {
+    if (window === window.top) {
+      return Promise.resolve({
+        ok: true,
+        ox: 0,
+        oy: 0,
+        clipL: 0,
+        clipT: 0,
+        clipR: window.innerWidth,
+        clipB: window.innerHeight,
+      });
+    }
+
+    // 快速通道：同源嵌套直接沿 frameElement 向上累加，0 异步开销
+    try {
+      let win = window;
+      let ox = 0;
+      let oy = 0;
+      const boxes = [];
+      let sameOriginOk = true;
+      while (win !== window.top) {
+        const fe = win.frameElement;
+        if (!fe) {
+          sameOriginOk = false;
+          break;
+        }
+        const box = contentBoxRect(fe, fe.getBoundingClientRect());
+        boxes.push(box);
+        ox += box.x;
+        oy += box.y;
+        win = win.parent;
+      }
+      if (sameOriginOk) {
+        let clipL = 0;
+        let clipT = 0;
+        let clipR = window.top.innerWidth;
+        let clipB = window.top.innerHeight;
+        let accX = 0;
+        let accY = 0;
+        for (let i = boxes.length - 1; i >= 0; i--) {
+          accX += boxes[i].x;
+          accY += boxes[i].y;
+          clipL = Math.max(clipL, accX);
+          clipT = Math.max(clipT, accY);
+          clipR = Math.min(clipR, accX + boxes[i].w);
+          clipB = Math.min(clipB, accY + boxes[i].h);
+        }
+        return Promise.resolve({ ok: true, ox, oy, clipL, clipT, clipR, clipB });
+      }
+    } catch (_) {
+      // 跨源时回退到 postMessage 链路
+    }
+
+    return new Promise((resolve) => {
+      const id = 'lt_' + ++offsetReqSeq + '_' + Math.random().toString(36).slice(2);
+      const timer = setTimeout(() => {
+        pendingOffsetReqs.delete(id);
+        resolve({ ok: false });
+      }, 300);
+      pendingOffsetReqs.set(id, (res) => {
+        clearTimeout(timer);
+        resolve(res && res.ok ? res : { ok: false });
+      });
+      try {
+        window.parent.postMessage({ __ltOffsetReq: id }, '*');
+      } catch (_) {
+        clearTimeout(timer);
+        pendingOffsetReqs.delete(id);
+        resolve({ ok: false });
+      }
     });
   }
 
+  // ---------- 轻量提示胶囊 ----------
+
+  function showToast(text, { isError = false, duration = 2200 } = {}) {
+    const root = mountRoot();
+    if (!root || !text) return;
+    if (!toastEl) {
+      toastEl = document.createElement('div');
+      toastEl.id = 'livetext-toast';
+      toastEl.setAttribute('role', 'status');
+    }
+    if (toastEl.parentNode !== root) root.appendChild(toastEl);
+    toastEl.textContent = text;
+    toastEl.classList.toggle('lt-toast-error', !!isError);
+
+    // 紧贴在按钮上方（若按钮未定位，则贴在视频底部居中）
+    const anchorF = isUsable(activeVideo) ? frameRect(activeVideo) : null;
+    if (anchorF && anchorF.w > 0 && anchorF.h > 0) {
+      const rightEdge = Math.max(12, window.innerWidth - (anchorF.x + anchorF.w - GAP_RIGHT));
+      const topY = Math.max(12, anchorF.y + anchorF.h - BTN_SIZE - GAP_BOTTOM - 38);
+      toastEl.style.right = rightEdge + 'px';
+      toastEl.style.left = 'auto';
+      toastEl.style.top = topY + 'px';
+    } else {
+      toastEl.style.right = '20px';
+      toastEl.style.left = 'auto';
+      toastEl.style.top = '20px';
+    }
+
+    toastEl.classList.add('lt-toast-show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      if (toastEl) toastEl.classList.remove('lt-toast-show');
+    }, duration);
+  }
+
   // ---------- 小标 ----------
+
+  function clearBtnError() {
+    clearTimeout(errorTimer);
+    errorTimer = null;
+    if (btn) btn.classList.remove('lt-error');
+  }
 
   function ensureBtn() {
     // ⚠️ 只判 btn 存不存在，**不再要求 isConnected**。
@@ -319,16 +527,15 @@
     btn = document.createElement('button');
     btn.id = 'livetext-btn';
     btn.type = 'button';
-    btn.title = '提取画面文字（实况文本）';
+    btn.title = DEFAULT_BTN_TITLE;
     btn.innerHTML = ICON;
     btn.addEventListener('click', onBtnClick, true);
     // 不在这里 appendChild —— 挂载点可能随时变（进/出全屏），由 syncBtnMount 统一负责
     return btn;
   }
 
-  function placeBtn() {
-    if (!btn || !isUsable(activeVideo)) return;
-    const f = frameRect(activeVideo);
+  function placeBtn(f) {
+    if (!btn || !f) return;
     btn.style.left = f.x + f.w - BTN_SIZE - GAP_RIGHT + 'px';
     btn.style.top = f.y + f.h - BTN_SIZE - GAP_BOTTOM + 'px';
   }
@@ -338,17 +545,21 @@
   // 「想不想显示（wantBtn）」和「能不能挂上去（mountRoot()）」是两件事，必须分开记：
   // video 自身全屏时挂不上去，只能暂时藏起来；等用户退出全屏，
   // scheduleRelocate 会再调一次，把它原样放回来。
-  // 以前没有这个区分 —— 藏起来之后 scheduleRelocate 开头的
-  // 「if (!btn.classList.contains('lt-show')) return」会让它**再也回不来**。
+  // 视频大部分滚出视口时也同理：可见区域放不下小标就暂时藏起来，滚回来再恢复。
   function syncBtnMount() {
-    if (!btn) return;
+    if (!btn || !isUsable(activeVideo)) return;
     const root = mountRoot();
     if (!root) {
       btn.classList.remove('lt-show');
       return;
     }
+    const f = frameRect(activeVideo);
+    if (f.w < BTN_SIZE + GAP_RIGHT * 2 || f.h < BTN_SIZE + GAP_BOTTOM) {
+      btn.classList.remove('lt-show');
+      return;
+    }
     if (btn.parentNode !== root) root.appendChild(btn);
-    placeBtn();
+    placeBtn(f);
     btn.classList.add('lt-show');
   }
 
@@ -373,31 +584,41 @@
     }
 
     const b = ensureBtn();
+    clearBtnError();
     b.classList.remove('lt-busy', 'lt-active');
+    b.title = DEFAULT_BTN_TITLE;
     syncBtnMount();
     state = 'idle';
   }
 
   function hideBtn() {
     wantBtn = false;
+    clearBtnError();
     if (btn) btn.classList.remove('lt-show', 'lt-busy', 'lt-active');
     if (state !== 'busy') state = 'idle';
   }
 
   // 保留归一化 OCR 坐标，窗口/播放器布局变化时只重排 DOM，不重复识别。
   //
-  // ⚠️ 缓存能复用的**前提**是「可见区 → 源画面」的映射没变。
-  //    OCR 给的是**相对于可见区**的归一化坐标，只有可见区框住的是源画面的同一块内容时，
-  //    把同一组归一化坐标套到新的可见区上才等价于"原样缩放"。
-  //    一旦可见区的宽高比变了，映射就变了 —— 最典型的是 object-fit: cover：
-  //      元素比 1.0 时看到源画面中间的 1:1 一块，元素比 2.33 时看到的是整幅，
-  //      同一个词的归一化 x 从 0.23 变成 0.36 —— 直接套用会整体偏移（实测偏 90px）。
-  //    contain 不受影响：它的可见区恒等于整帧，比例永远等于视频本身。
-  //    所以用「可见区宽高比」当这组缓存还作不作数的判据。
+  // ⚠️ 缓存能复用的**前提**是「未裁剪画面 → 源画面」的映射没变（用未裁剪画面的宽高比判别）。
+  //    同时记录截图区域相对于未裁剪画面的归一化子矩形 layerSubRect（正常全可见时是 0,0,1,1；
+  //    若识别时视频已被视口裁掉一部分，则为对应的子区域）。
+  //    这样页面轻度滚动把视频顶部裁掉几像素时，文字层仍能稳稳跟随画面，不会被误清。
   let layerLines = null;
   let layerAspect = 0;
+  let layerSubRect = null; // { rx, ry, rw, rh } 相对于 rawFrameRect 的归一化子区
 
   const aspectOf = (r) => (r && r.h > 0 ? r.w / r.h : 0);
+
+  function subRectToViewport(raw, sub) {
+    if (!sub) return raw;
+    return {
+      x: raw.x + sub.rx * raw.w,
+      y: raw.y + sub.ry * raw.h,
+      w: sub.rw * raw.w,
+      h: sub.rh * raw.h,
+    };
+  }
 
   function clearLayer() {
     if (layer && layer.isConnected) layer.remove();
@@ -405,8 +626,26 @@
     layerVideo = null;
     layerLines = null;
     layerAspect = 0;
-    if (btn) btn.classList.remove('lt-active', 'lt-busy');
+    layerSubRect = null;
+    if (btn) {
+      btn.classList.remove('lt-active', 'lt-busy');
+      if (!btn.classList.contains('lt-error')) btn.title = DEFAULT_BTN_TITLE;
+    }
     if (state !== 'busy') state = 'idle';
+  }
+
+  // 当主视频被 SPA 路由/弹窗从 DOM 移除（且未触发 emptied）时，回收残留按钮和文字层。
+  function cleanupDetachedVideo() {
+    if (!activeVideo || isUsable(activeVideo)) return;
+    taskToken++;
+    cancelAutoRecognize();
+    clearLayer();
+    hideBtn();
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    activeVideo = null;
   }
 
   // 撤掉「孤儿文字层」。
@@ -441,19 +680,32 @@
     const maxH = img.naturalHeight;
     const sx = Math.max(0, Math.min(maxW - 1, Math.round(f.x * dpr)));
     const sy = Math.max(0, Math.min(maxH - 1, Math.round(f.y * dpr)));
-    const w = Math.max(1, Math.min(maxW - sx, Math.round(f.w * dpr)));
-    const h = Math.max(1, Math.min(maxH - sy, Math.round(f.h * dpr)));
+    const sw = Math.max(1, Math.min(maxW - sx, Math.round(f.w * dpr)));
+    const sh = Math.max(1, Math.min(maxH - sy, Math.round(f.h * dpr)));
+
+    // 4K/5K 高分屏下按比例封顶，Vision 返回归一化坐标不受影响，且大幅降低编码与 IPC 耗时
+    const scale = Math.min(1, MAX_OCR_EDGE_PX / Math.max(sw, sh));
+    const dw = Math.max(1, Math.round(sw * scale));
+    const dh = Math.max(1, Math.round(sh * scale));
+
     const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
+    c.width = dw;
+    c.height = dh;
     const ctx = c.getContext('2d');
-    ctx.drawImage(img, sx, sy, w, h, 0, 0, w, h);
-    // 顺手给裁剪结果做个体检：**全黑 / 几乎全黑 / 有内容但没字** 是完全不同的病。
-    // 实测光看「画面里没有识别到文字」这一句，永远分不出是「裁到黑边」还是「那帧真没字」。
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
+
+    // 用 64x36 降采样小画布做亮度体检：仅占 ~9KB（原图 4K getImageData 约 33MB），极快且不阻塞主线程
     try {
-      const data = ctx.getImageData(0, 0, w, h).data;
+      const tw = 64;
+      const th = 36;
+      const tc = document.createElement('canvas');
+      tc.width = tw;
+      tc.height = th;
+      const tctx = tc.getContext('2d');
+      tctx.drawImage(c, 0, 0, dw, dh, 0, 0, tw, th);
+      const data = tctx.getImageData(0, 0, tw, th).data;
       let sum = 0, dark = 0, n = 0, maxL = 0;
-      for (let i = 0; i < data.length; i += 16) { // 每 4 个像素采一个，够用且快
+      for (let i = 0; i < data.length; i += 4) {
         const l = (data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000;
         sum += l;
         n++;
@@ -461,7 +713,7 @@
         if (l > maxL) maxL = l;
       }
       lastCropStats = {
-        裁剪尺寸: w + 'x' + h,
+        裁剪尺寸: dw + 'x' + dh,
         平均亮度: Math.round(sum / n),
         近黑占比: Math.round((dark / n) * 100) + '%',
         最亮: Math.round(maxL),
@@ -469,7 +721,8 @@
     } catch (e) {
       lastCropStats = { 体检失败: String(e) };
     }
-    return c.toDataURL('image/png').split(',')[1];
+    // 使用高质量 JPEG（0.92）：PoC 实测压缩容忍度极高，相比无损 PNG 体积缩小 10 倍、编码快数倍
+    return c.toDataURL('image/jpeg', 0.92).split(',')[1];
   }
 
   // ---------- 文本层 ----------
@@ -503,7 +756,7 @@
   // 这样 Yomitan 这类日语词典扩展能扫描到这些文本节点，从而支持悬停查词。
   // video：这层文字是为哪个视频生成的。显式传进来而不是读 activeVideo ——
   //        识别是异步的，中途主视频可能已经换了人，按 activeVideo 记会把主人记错。
-  function renderLayer(lines, f, { showHint = true, video = null } = {}) {
+  function renderLayer(lines, f, { showHint = true, video = null, rawAspect = 0, subRect = null } = {}) {
     if (layer && layer.isConnected) layer.remove();
 
     const el = document.createElement('div');
@@ -513,31 +766,49 @@
     el.style.width = f.w + 'px';
     el.style.height = f.h + 'px';
 
+    // 全屏时文字层挂在播放器容器内部，点击/拖选/双击文字块产生的 click / dblclick
+    // 绝不能冒泡给播放器（否则播放器会立刻恢复播放或退出全屏，把选区当场清掉）。
+    // 这里只 stopPropagation，绝不 preventDefault —— 保留原生拖选、双击选词、右键复制。
+    el.addEventListener('click', (ev) => ev.stopPropagation());
+    el.addEventListener('dblclick', (ev) => ev.stopPropagation());
+
     const pending = [];
 
     for (const l of lines) {
       const s = document.createElement('span');
       s.className = 'lt-t';
 
-      // 日语/中文排版里画面上多是全角空格，而 OCR 常给半角空格（宽度只有约 1/4），
-      // 会让空格后面的字符整体前移，表现为「某些字莫名错位」。含 CJK 的文本统一换成全角。
-      let text = l.text;
-      if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) {
-        text = text.replace(/ /g, '\u3000');
-      }
+      // 仅将两个 CJK 字符之间的半角空格换成全角，对齐 CJK 排版的同时，
+      // 避免污染混排英文/代码里的普通空格（否则复制粘贴到终端会报语法错）。
+      const text = l.text.replace(
+        /([\u3040-\u30ff\u4e00-\u9fff]) (?=[\u3040-\u30ff\u4e00-\u9fff])/g,
+        '$1\u3000'
+      );
       s.textContent = text;
-      s.dataset.ltTargetW = (l.w * f.w).toFixed(1);
 
+      const wPx = l.w * f.w;
       const hPx = l.h * f.h;
+      const charCount = text.length;
+      const isVertical = hPx > wPx * 1.4 && charCount >= 2;
+
+      s.dataset.ltTargetW = wPx.toFixed(1);
       s.style.left = l.x * f.w + 'px';
       // Vision 原点在左下，CSS 原点在左上 —— 这里做一次上下翻转
       s.style.top = (1 - l.y - l.h) * f.h + 'px';
       s.style.height = hPx + 'px';
-      s.style.lineHeight = hPx + 'px';
-      s.style.fontSize = hPx * 0.94 + 'px';
+
+      if (isVertical) {
+        s.style.writingMode = 'vertical-rl';
+        s.style.width = wPx + 'px';
+        s.style.lineHeight = wPx + 'px';
+        s.style.fontSize = Math.max(8, Math.min(wPx * 0.94, hPx / charCount)).toFixed(2) + 'px';
+      } else {
+        s.style.lineHeight = hPx + 'px';
+        s.style.fontSize = hPx * 0.94 + 'px';
+        pending.push({ node: s, targetW: wPx, curSize: hPx * 0.94, n: charCount });
+      }
 
       el.appendChild(s);
-      pending.push({ node: s, targetW: l.w * f.w });
     }
 
     // video 元素自身全屏时无处可挂（见 mountRoot 注释）。
@@ -550,39 +821,42 @@
     layer = el;
     layerVideo = video || activeVideo;
     layerLines = lines;
-    layerAspect = aspectOf(f);
+    layerAspect = rawAspect || aspectOf(f);
+    layerSubRect = subRect || { rx: 0, ry: 0, rw: 1, rh: 1 };
 
-    // 把每块文字的实际渲染宽度校准到 OCR 给的 bbox 宽度。
+    // 批量校准渲染宽度：先统一读、再统一写，将 2N 次强制同步回流降为 2 次。
     // 这一步对词典扩展很关键：Yomitan 靠「鼠标坐标 → 字符序号」查词，
-    // 若渲染宽度与画面上的实际文字宽度不符，字符序号会随位置累积偏移，
-    // 表现为「行首的词准，越靠行尾偏得越多」。
+    // 若渲染宽度与画面上的实际文字宽度不符，字符序号会随位置累积偏移。
     // 用 letter-spacing 而不是 transform:scaleX —— 后者会干扰命中判定。
     requestAnimationFrame(() => {
       if (layer !== el) return;
-      for (const item of pending) {
-        const node = item.node;
-        const n = node.textContent.length;
-        if (n < 2 || item.targetW <= 0) continue;
+      const valid = pending.filter((item) => item.n >= 2 && item.targetW > 0 && item.curSize > 0);
+      if (!valid.length) return;
 
-        // 第一步：按实际渲染宽度反推合适的字号，让文字宽度自然逼近 OCR 给的宽度。
-        // 只靠 letter-spacing 的话，字号偏大时字符会被压得互相重叠 —— 既显得挤，
-        // 也会让词典扩展的「坐标→字符」定位变钝。
-        node.style.letterSpacing = '';
-        const curSize = parseFloat(node.style.fontSize);
-        const natural0 = node.getBoundingClientRect().width;
-        if (natural0 > 0 && curSize > 0) {
-          const want = curSize * (item.targetW / natural0);
-          // 限制调整幅度，避免个别 OCR 误差把字号拉飞
-          const clamped = Math.max(curSize * 0.6, Math.min(curSize * 1.7, want));
-          node.style.fontSize = clamped.toFixed(2) + 'px';
-        }
+      // 阶段 1：批量读取自然宽度（1 次布局）
+      const widths0 = valid.map((item) => item.node.getBoundingClientRect().width);
 
-        // 第二步：剩余误差用 letter-spacing 收尾
-        const natural1 = node.getBoundingClientRect().width;
-        if (natural1 > 0) {
-          const ls = (item.targetW - natural1) / (n - 1);
-          if (Math.abs(ls) <= 10) node.style.letterSpacing = ls.toFixed(2) + 'px';
-        }
+      // 阶段 2：批量写入反推字号
+      for (let i = 0; i < valid.length; i++) {
+        const natural0 = widths0[i];
+        if (natural0 <= 0) continue;
+        const item = valid[i];
+        const want = item.curSize * (item.targetW / natural0);
+        // 限制调整幅度，避免个别 OCR 误差把字号拉飞
+        const clamped = Math.max(item.curSize * 0.6, Math.min(item.curSize * 1.7, want));
+        item.node.style.fontSize = clamped.toFixed(2) + 'px';
+      }
+
+      // 阶段 3：批量读取调整后的宽度（1 次布局）
+      const widths1 = valid.map((item) => item.node.getBoundingClientRect().width);
+
+      // 阶段 4：批量写入 letter-spacing 收尾
+      for (let i = 0; i < valid.length; i++) {
+        const natural1 = widths1[i];
+        if (natural1 <= 0) continue;
+        const item = valid[i];
+        const ls = (item.targetW - natural1) / (item.n - 1);
+        if (Math.abs(ls) <= 10) item.node.style.letterSpacing = ls.toFixed(2) + 'px';
       }
     });
 
@@ -607,10 +881,6 @@
     if (state === 'busy') return;
     if (!isUsable(activeVideo)) return;
 
-    state = 'busy';
-    btn.classList.add('lt-busy');
-    btn.classList.remove('lt-active');
-
     const v = activeVideo;
     // 领票：此刻的 taskToken 代表「当前有效」。之后一旦有人 +1，这张票就作废。
     const token = taskToken;
@@ -627,10 +897,13 @@
 
     state = 'busy';
     busyToken = token;
+    clearBtnError();
     btn.classList.add('lt-busy');
     btn.classList.remove('lt-active');
 
-    let f = frameRect(v);
+    let raw0 = rawFrameRect(v);
+    let f = clipToViewport(raw0);
+    let cropRectTop = f;
 
     // 出错的现场数据，catch 里一起打出来。
     // 为什么要它：content script 的 console **会显示在扩展的「错误」页上**，
@@ -642,16 +915,36 @@
     try {
       let cap;
       try {
-        // 抓帧前把小标藏起来，免得它自己被拍进画面里
+        // 抓帧前把小标与提示胶囊立刻藏起来（用 visibility:hidden 绕开 opacity 过渡，避免残影被拍进画面）
         btn.style.visibility = 'hidden';
+        if (toastEl) {
+          toastEl.classList.remove('lt-toast-show');
+          toastEl.style.visibility = 'hidden';
+        }
         hiddenCount++;
         await nextFrame();
         // 等待隐藏小标的两帧期间，用户可能切了全屏或播放器刚完成布局。
         // 在发起截图前重新取坐标，避免用旧窗口尺寸裁剪新布局的截图。
         if (stale()) { releaseBusy(); return; }
         if (!isUsable(v)) throw new Error('视频已离开页面或不可用，请重新尝试');
-        f = frameRect(v);
-        if (f.w <= 0 || f.h <= 0) throw new Error('无法获取当前视频画面区域');
+        raw0 = rawFrameRect(v);
+        f = clipToViewport(raw0);
+
+        const topInfo = await getFrameOffsetToTop();
+        if (stale()) { releaseBusy(); return; }
+        if (!topInfo.ok) throw new Error('无法定位内嵌播放器画面坐标');
+
+        // 将本帧内矩形换算为顶层标签页坐标，并与顶层视口求交（captureVisibleTab 截的是顶层可见区）
+        const tl = Math.max(f.x + topInfo.ox, topInfo.clipL);
+        const tt = Math.max(f.y + topInfo.oy, topInfo.clipT);
+        const tr = Math.min(f.x + f.w + topInfo.ox, topInfo.clipR);
+        const tb = Math.min(f.y + f.h + topInfo.oy, topInfo.clipB);
+        cropRectTop = { x: tl, y: tt, w: Math.max(0, tr - tl), h: Math.max(0, tb - tt) };
+        f = { x: tl - topInfo.ox, y: tt - topInfo.oy, w: cropRectTop.w, h: cropRectTop.h };
+
+        if (raw0.w <= 0 || raw0.h <= 0 || cropRectTop.w <= 0 || cropRectTop.h <= 0) {
+          throw new Error('无法获取当前视频画面区域');
+        }
         cap = await sendMsg({ type: 'capture' });
       } finally {
         // 用「有几趟任务正在藏小标」的计数决定什么时候恢复显示，而不是直接置空：
@@ -661,6 +954,7 @@
         if (hiddenCount <= 0) {
           hiddenCount = 0;
           btn.style.visibility = '';
+          if (toastEl) toastEl.style.visibility = '';
         }
       }
 
@@ -671,7 +965,7 @@
       if (!cap.ok) throw new Error(cap.error);
       capBytes = (cap.dataUrl || "").length;
 
-      const png = await cropToBase64(cap.dataUrl, f);
+      const png = await cropToBase64(cap.dataUrl, cropRectTop);
       if (stale()) { releaseBusy(); return; }
 
       const res = await sendMsg({ type: 'ocr', png: png, langs: LANGS });
@@ -683,19 +977,28 @@
       if (!lines.length) throw new Error('画面里没有识别到文字');
 
       // 截图/OCR 是异步的；期间播放器可能切入全屏或改变布局。
-      // OCR 框坐标是相对**截图那一刻的可见区**的归一化坐标，所以落图时要重新取当前画面矩形。
-      //
-      // ⚠️ 但只有「可见区宽高比没变」时，新矩形才框住源画面的同一块内容，
-      //    归一化坐标才等价于原样缩放。比例一变（object-fit: cover 下切全屏就是这种情况），
-      //    映射跟着变，套上去会让整层文字错位 —— 与其画错，不如让用户重新识别一次。
-      const currentFrame = frameRect(v);
-      if (!isUsable(v) || currentFrame.w <= 0 || currentFrame.h <= 0) {
+      // 比较**未裁剪画面**的宽高比：轻度滚动不会影响宽高比，只有 object-fit: cover 切全屏等
+      // 真正改变画面裁切映射的情况才作废。
+      const raw1 = rawFrameRect(v);
+      if (!isUsable(v) || raw1.w <= 0 || raw1.h <= 0) {
         throw new Error('视频画面已变化，请重新识别');
       }
-      if (Math.abs(aspectOf(currentFrame) - aspectOf(f)) > 0.01) {
+      if (Math.abs(aspectOf(raw1) - aspectOf(raw0)) > 0.01) {
         throw new Error('识别期间画面比例发生了变化，请重新识别');
       }
-      renderLayer(lines, currentFrame, { showHint, video: v });
+      const subRect = {
+        rx: (f.x - raw0.x) / raw0.w,
+        ry: (f.y - raw0.y) / raw0.h,
+        rw: f.w / raw0.w,
+        rh: f.h / raw0.h,
+      };
+      const targetRect = subRectToViewport(raw1, subRect);
+      renderLayer(lines, targetRect, {
+        showHint,
+        video: v,
+        rawAspect: aspectOf(raw1),
+        subRect,
+      });
       state = 'active';
       releaseBusy();
       btn.classList.remove('lt-busy');
@@ -748,12 +1051,14 @@
       const msg = err && err.message ? err.message : String(err);
       btn.classList.remove('lt-busy');
       btn.classList.add('lt-error');
-      // 把错误写到 title 上：content script 的 console 在隔离世界里，
-      // 外部工具读不到，写进 DOM 才能被读到
+      // 把错误写到 title 上供排障读取，同时弹轻量胶囊告诉用户具体原因
       btn.title = '出错：' + msg + '｜' + JSON.stringify(diag);
+      showToast(msg, { isError: true, duration: 2600 });
       state = 'idle';
       releaseBusy();
-      setTimeout(() => {
+      clearTimeout(errorTimer);
+      errorTimer = setTimeout(() => {
+        errorTimer = null;
         if (btn) btn.classList.remove('lt-error');
       }, 2500);
     }
@@ -823,6 +1128,12 @@
         // 不过滤的话那个小窗上也会冒出小标
         if (!isMainVideo(v)) return;
         showBtn(v);
+        if (shortcutPendingVideo === v) {
+          shortcutPendingVideo = null;
+          cancelAutoRecognize();
+          runRecognize({ showHint: true });
+          return;
+        }
         // 开了「暂停即识别」就顺手跑一次，不用再点小标。
         // 这里**故意不先判 AUTO_ON_PAUSE**：开关值从 chrome.storage 异步读来，
         // 但 600ms 后定时器真正执行时才读一次 —— 那时值一定已经到位，更稳。
@@ -846,6 +1157,8 @@
     const checkAlreadyPaused = () => {
       if (bootChecked || hasPlayed) return;
       if (!v.paused || !isMainVideo(v)) return;
+      // 已经有正在服务的主视频时，后加载完元数据的次视频不能抢占焦点
+      if (activeVideo && activeVideo !== v && isUsable(activeVideo)) return;
       bootChecked = true;
       showBtn(v);
       scheduleAutoRecognize(v);
@@ -872,13 +1185,43 @@
     );
 
     v.addEventListener(
+      'seeking',
+      () => {
+        if (activeVideo !== v || !v.paused) return;
+        // 暂停态下拖动进度条 / 方向键切帧：旧帧文字层立刻作废
+        taskToken++;
+        cancelAutoRecognize();
+        clearLayer();
+      },
+      true
+    );
+
+    v.addEventListener(
+      'seeked',
+      () => {
+        if (activeVideo !== v || !v.paused) return;
+        if (state === 'active' || state === 'busy') {
+          taskToken++;
+          clearLayer();
+        }
+        if (wantBtn) scheduleAutoRecognize(v);
+      },
+      true
+    );
+
+    v.addEventListener(
       'emptied',
       () => {
         // 只有当前主视频源被清空，才作废当前识别任务。
         if (activeVideo === v) {
           taskToken++;
+          cancelAutoRecognize();
           clearLayer();
           hideBtn();
+          if (resizeObserver) {
+            resizeObserver.disconnect();
+            resizeObserver = null;
+          }
           activeVideo = null;
         }
       },
@@ -886,10 +1229,15 @@
     );
   }
 
-  // ---------- 扫描并绑定页面上的 video ----------
-  function scan() {
-    const list = document.querySelectorAll('video');
+  // ---------- 扫描并绑定页面上的 video（含开放 Shadow DOM） ----------
+  function scan(root = document) {
+    if (root === document) cleanupDetachedVideo();
+    const list = root.querySelectorAll('video');
     for (let i = 0; i < list.length; i++) bindVideo(list[i]);
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) scan(all[i].shadowRoot);
+    }
   }
 
   scan();
@@ -917,25 +1265,25 @@
       requestAnimationFrame(() => {
         relocatePending = false;
 
-        // 主视频切换时仍清理孤儿层；同一视频仅发生布局变化时，
+        // 主视频切换时仍清理孤儿层；同一视频仅发生布局/滚动变化时，
         // 用缓存的归一化 OCR 坐标重排文字框，不重复抓帧或识别。
         if (layer && layerVideo && layerVideo !== activeVideo) {
           clearLayer();
         } else if (state === 'active' && layer && layerLines && layerVideo === activeVideo) {
           const lines = layerLines;
           const video = layerVideo;
+          const subRect = layerSubRect;
           const wasHinted = layer.dataset.ltHinted === '1';
           const hintVisible = layer.classList.contains('lt-hint');
-          const f = frameRect(video);
-          if (!isUsable(video) || f.w <= 0 || f.h <= 0) {
+          // 使用未裁剪画面 rawFrameRect 校验宽高比与重定位：
+          // 轻度滚动导致视频顶部被视口裁掉几像素时，未裁剪画面宽高比不变，文字层稳定跟随不消失。
+          const raw = rawFrameRect(video);
+          if (!isUsable(video) || raw.w <= 0 || raw.h <= 0) {
             clearLayer();
-          } else if (Math.abs(aspectOf(f) - layerAspect) > 0.01) {
-            // 可见区的宽高比变了 ⇒ 「可见区 → 源画面」的映射也变了，
-            // 缓存里的归一化坐标不再对应同一块画面内容，套上去只会整体错位。
-            // 画一层位置错的文字比不显示更糟：它照样能被选中、被复制走，等于给出错的数据。
-            // 所以这里撤掉，让用户重新识别一次。
+          } else if (Math.abs(aspectOf(raw) - layerAspect) > 0.01) {
+            // 未裁剪画面的宽高比变了（如 object-fit: cover 切全屏）⇒ 映射关系已变，撤层防错位。
             console.warn(
-              '[Live Text] 画面比例已变化（' + layerAspect.toFixed(3) + ' → ' + aspectOf(f).toFixed(3) +
+              '[Live Text] 画面比例已变化（' + layerAspect.toFixed(3) + ' → ' + aspectOf(raw).toFixed(3) +
               '），缓存的文字坐标不再适用，已撤除文字层；请重新识别'
             );
             clearLayer();
@@ -943,15 +1291,21 @@
             // video 元素自身全屏时没有可用挂载点；保留缓存，退出全屏后再重排。
             const root = mountRoot();
             if (root) {
+              const target = subRectToViewport(raw, subRect);
               const oldW = parseFloat(layer.style.width) || 0;
               const oldH = parseFloat(layer.style.height) || 0;
               // 纯滚动/位移时只移动容器，不重建文字节点，避免破坏当前选区。
               // 若尺寸或全屏挂载根变化，才重排文字框。
-              if (layer.parentNode === root && Math.abs(oldW - f.w) < 0.5 && Math.abs(oldH - f.h) < 0.5) {
-                layer.style.left = f.x + 'px';
-                layer.style.top = f.y + 'px';
+              if (layer.parentNode === root && Math.abs(oldW - target.w) < 0.5 && Math.abs(oldH - target.h) < 0.5) {
+                layer.style.left = target.x + 'px';
+                layer.style.top = target.y + 'px';
               } else {
-                renderLayer(lines, f, { showHint: hintVisible, video });
+                renderLayer(lines, target, {
+                  showHint: hintVisible,
+                  video,
+                  rawAspect: aspectOf(raw),
+                  subRect,
+                });
                 if (layer) layer.dataset.ltHinted = wasHinted ? '1' : '0';
               }
             }
@@ -960,13 +1314,14 @@
           dropStaleLayer();
         }
 
+        // 若主视频已被移除（SPA 切换/关弹窗且未触发 emptied），回收残留按钮
+        cleanupDetachedVideo();
         if (!isUsable(activeVideo)) return;
         // ⚠️ 判据是「想不想显示」而不是「当前有没有 lt-show」：
-        //    后者在 video 自身全屏期间会被摘掉，用它判断就会导致退出全屏后小标再也回不来。
+        //    后者在 video 自身全屏或滚出视口期间会被摘掉，用它判断就会导致回来后小标消失。
         if (!wantBtn || !btn) return;
 
-        // 全屏进出时挂载点会变（body ⇄ fullscreenElement）；video 自身全屏则无处可挂，
-        // syncBtnMount 会先把它藏起来，等退出全屏再放出来。
+        // 全屏进出 / 滚动时挂载点与可见性会变，交由 syncBtnMount 统一处理
         syncBtnMount();
       });
     });
@@ -1011,11 +1366,33 @@
    *
    * 这是**结构性**判据，不猜 class 名、不看 z-index、也不依赖 position ⇒ 稳。
    */
+  const INTERACTIVE_SELECTOR =
+    'button, a, input, select, textarea, summary, label, ' +
+    '[role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], ' +
+    '[role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], ' +
+    '[role="slider"], [role="checkbox"], [role="radio"], [role="menu"], ' +
+    'ul > li, ol > li, [contenteditable="true"]';
+
+  /** 目标是否为播放器内的交互控件（画质/字幕/倍速菜单、分享按钮、片尾卡片等）。
+   *  这些控件位于画面区域内且常高于底部 60px，绝不能被吞掉点击或触发 300ms 兜底播放。 */
+  function isInteractiveControl(t) {
+    if (!t || !t.closest) return false;
+    const hit = t.closest(INTERACTIVE_SELECTOR);
+    if (!hit || hit === activeVideo) return false;
+    // 若命中元素本身包着 video（如某些播放器给外层容器标了 role="button" 或信息流 <li>），不视为独立控件
+    if (hit.contains && hit.contains(activeVideo)) return false;
+    return true;
+  }
+
   function belongsToPlayerSubtree(t) {
     if (!t) return false;
-    for (let el = t; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+    for (
+      let el = t;
+      el && el !== document.body && el !== document.documentElement;
+      el = el.parentElement || (el.parentNode && el.parentNode.host) || null
+    ) {
       if (el === activeVideo) return true;
-      if (el.contains && el.contains(activeVideo)) return true;
+      if (containsDeep(el, activeVideo)) return true;
     }
     return false;
   }
@@ -1025,25 +1402,18 @@
     if (!isUsable(activeVideo)) return false;
     // ① 必须属于播放器自己那一支（第三方词典/翻译工具的浮条绝不能被接管）
     if (!belongsToPlayerSubtree(ev.target)) return false;
+    // ② 播放器自身的交互控件（设置菜单、画质、字幕、分享按钮等）绝不接管
+    if (isInteractiveControl(ev.target)) return false;
 
     const f = frameRect(activeVideo);
     if (ev.clientX < f.x || ev.clientX > f.x + f.w) return false;
     if (ev.clientY < f.y || ev.clientY > f.y + f.h) return false;
-    // ② 底部控制栏那一条让给网站（点进度条应当按网站原本的行为走）
+    // ③ 底部控制栏那一条让给网站（点进度条应当按网站原本的行为走）
     if (ev.clientY > f.y + f.h - CONTROL_STRIP_PX) return false;
     return true;
   }
 
-  /** 点击是不是落在「我们自己的东西」上（小标 / 文字块）。
-   *
-   *  ⚠️ 小标必须在这里排掉：它本来挂在 body 下（安全），但**全屏时 `mountRoot()` 返回全屏元素**，
-   *     小标就被挂进了**播放器子树**里 ⇒ `belongsToPlayerSubtree(btn)` 判为真；
-   *     而它的位置（底边内缩 46px）又刚好落在 60px 控制栏**之外** ⇒ `inOverlayZone` 也成立。
-   *     于是连踩两坑（实测，只有全屏才复现，非全屏看不出来）：
-   *       ① 有选区时点小标 → 那一下被当成"取消选中"吞掉 ⇒ **点了没反应** ✗
-   *       ② 「补亮」那一支（state 仍是 'active'，见 onBtnClick）→ 冒泡里的兜底播放被触发
-   *          ⇒ **点一下图标，视频自己就播起来了** ✗
-   */
+  /** 点击是不是落在「我们自己的东西」上（小标 / 文字块）。 */
   function isOwnUi(t) {
     if (!t || !t.closest) return false;
     return !!(t.closest('.lt-t') || t.closest('#livetext-btn'));
@@ -1054,19 +1424,8 @@
     return !!sel && !sel.isCollapsed && String(sel).length > 0;
   }
 
-  // ── 手势记录：mousedown 记起点，click 时判断「这一下到底是什么」 ──
-  //
-  // 三种手势必须分开（都在 state==='active'、都点在画面空白处）：
-  //   ① 【点一下】    → 第一下：**取消选中，且不播放**
-  //   ② 【拖选收尾】  → **保住刚拖出来的选区**，但别让网站接走这一下（否则它会 toggle 播放）
-  //   ③ 【第二下点】  → 交给下面冒泡的兜底播放
-  //
-  // ⚠️ 判据**不能只看"此刻有没有选区"**：
-  //    拖选收尾时浏览器也会补一个 click，那时选区是**新的、非空的** ——
-  //    误当成 ① 就会把用户刚拖出来的选区当场抹掉 ✗（实测踩过）
-  //    真正的判据是「**mousedown → click 之间鼠标有没有位移**」。
   const DRAG_THRESHOLD_PX = 5;
-  let gesture = null; // 本次点击的起点 + 起手时有没有选区
+  let gesture = null; // 本次点击的起点 + 起手时有没有选区 + 是否从文字层起手
 
   document.addEventListener(
     'mousedown',
@@ -1076,15 +1435,32 @@
       // 否则我们那次 stopPropagation 可能把网站的右键菜单一起挡掉。
       if (ev.button !== 0) return;
       if (state !== 'active') return;
-      if (!inOverlayZone(ev)) return;
-      if (isOwnUi(ev.target)) return; // 文字块上 = 拖选中；小标上 = 点按钮
 
-      gesture = { x: ev.clientX, y: ev.clientY, hadSelection: hasRealSelection() };
+      // 从文字块起手拖选：记下 fromLayer 但不拦 mousedown，
+      // 这样全屏下拖到空白区松手时，capture click 能拦住冒泡到播放器容器的 click。
+      if (ev.target && ev.target.closest && ev.target.closest('.lt-t')) {
+        gesture = {
+          x: ev.clientX,
+          y: ev.clientY,
+          hadSelection: hasRealSelection(),
+          fromLayer: true,
+        };
+        return;
+      }
+
+      if (isOwnUi(ev.target)) return; // 小标上 = 点按钮
+      if (!inOverlayZone(ev)) return;
+
+      gesture = {
+        x: ev.clientX,
+        y: ev.clientY,
+        hadSelection: hasRealSelection(),
+        fromLayer: false,
+      };
 
       if (gesture.hadSelection) {
         // ⚠️ 这里**只 stopPropagation，绝不 preventDefault**：
         //    preventDefault 会连带禁掉浏览器「拖选」的默认行为 ✗
-        //    ⇒ 用户从空白处起手重新拖选时选不中（这个 bug 实测存在过，已修）
         ev.stopPropagation();
       }
     },
@@ -1098,13 +1474,22 @@
       gesture = null; // 一次性消费
 
       if (state !== 'active') return;
-      if (!inOverlayZone(ev)) return;
-      if (isOwnUi(ev.target)) return;
       if (!g) return; // 没有对应的 mousedown（键盘触发 / 脚本合成）→ 不插手
 
       const moved =
         Math.abs(ev.clientX - g.x) > DRAG_THRESHOLD_PX ||
         Math.abs(ev.clientY - g.y) > DRAG_THRESHOLD_PX;
+
+      // 从文字层起手拖选，在空白区松手（全屏下 click 会落在公共祖先 fullscreenElement 上）
+      if (g.fromLayer) {
+        if ((moved || hasRealSelection()) && !isOwnUi(ev.target) && belongsToPlayerSubtree(ev.target)) {
+          ev.stopPropagation();
+        }
+        return;
+      }
+
+      if (isOwnUi(ev.target)) return;
+      if (!inOverlayZone(ev)) return;
 
       // ① 拖选收尾：**保住新选区**，但把这一下吞掉（网站收不到 ⇒ 不会自己播起来）
       if (moved && hasRealSelection()) {
@@ -1156,4 +1541,113 @@
     },
     false
   );
+
+  // ---------- 复制轻提示 + Esc 收起 + 快捷键触发 ----------
+
+  document.addEventListener(
+    'copy',
+    () => {
+      if (state !== 'active' || !layer) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !String(sel).length) return;
+      if (containsDeep(layer, sel.anchorNode) || containsDeep(layer, sel.focusNode)) {
+        showToast('已复制文字', { duration: 1500 });
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'keydown',
+    (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (state !== 'active' || !layer) return;
+      // 全屏下 Esc 留给浏览器原生退出全屏，不抢占
+      if (document.fullscreenElement || document.webkitFullscreenElement) return;
+      const t = ev.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+
+      if (hasRealSelection()) {
+        const sel = window.getSelection();
+        if (sel) sel.removeAllRanges();
+        return;
+      }
+      clearLayer();
+    },
+    false
+  );
+
+  function findLargestMainVideo(root = document, best = { v: null, area: 0 }) {
+    const list = root.querySelectorAll('video');
+    for (let i = 0; i < list.length; i++) {
+      const v = list[i];
+      if (!isMainVideo(v)) continue;
+      const r = v.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > best.area) {
+        best.v = v;
+        best.area = area;
+      }
+    }
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) findLargestMainVideo(all[i].shadowRoot, best);
+    }
+    return best.v;
+  }
+
+  function handleShortcutToggle() {
+    scan();
+    const v =
+      isUsable(activeVideo) && isMainVideo(activeVideo)
+        ? activeVideo
+        : findLargestMainVideo();
+    if (!v) return false;
+
+    // 已识别出文字层：同点击小标语义（未亮过先补亮，否则收起）
+    if (state === 'active' && activeVideo === v && v.paused) {
+      if (layer && layer.dataset.ltHinted !== '1') {
+        layer.dataset.ltHinted = '1';
+        applyHint(layer, { instant: true });
+      } else {
+        clearLayer();
+      }
+      return true;
+    }
+
+    if (state === 'busy') return true;
+
+    const triggerNow = () => {
+      cancelAutoRecognize();
+      if (activeVideo !== v || !wantBtn) showBtn(v);
+      runRecognize({ showHint: true });
+    };
+
+    if (!v.paused) {
+      // 播放中按快捷键：由 pause 事件本身顺势触发识别，避免 pause 晚于 rAF 导致 taskToken++ 误取消
+      shortcutPendingVideo = v;
+      v.pause();
+      setTimeout(() => {
+        if (shortcutPendingVideo === v) {
+          shortcutPendingVideo = null;
+          if (v.paused && isUsable(v)) triggerNow();
+        }
+      }, 200);
+    } else {
+      triggerNow();
+    }
+    return true;
+  }
+
+  try {
+    chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+      if (msg && msg.type === 'toggle-livetext') {
+        if (msg.iframeOnly && window === window.top) return false;
+        const handled = handleShortcutToggle();
+        sendResponse({ handled });
+        return false;
+      }
+      return false;
+    });
+  } catch (_) {}
 })();
