@@ -103,7 +103,7 @@ Der Preis dafür: Jedes Pausieren startet eine Erkennung (ca. 0,2–0,6 s) — d
 | Dichter Terminal-Text | ✅ 72 % von 128 Zeilen perfekt |
 | Kontrastarmer grauer Text | ❌ Scheitert — die Konfidenz fällt jedoch auf 0,3, sodass unzuverlässige Ergebnisse erkennbar sind |
 
-Dauer: **0,5–1 s** bei typischen Bildern; ca. **1,1 s** bei dichten Terminal-Screens.
+Dauer: ca. **0,2–0,5 s** bei typischen Bildern über die warme Verbindung (beendet sich nach 45 s Leerlauf automatisch); ca. **0,5–1 s** beim Kaltstart oder dichten Terminal-Screens.
 
 ---
 
@@ -130,7 +130,7 @@ Dafür wurden drei Anpassungen vorgenommen:
 |---|---|
 | `color: #fff` + `-webkit-text-fill-color: transparent` | Manche Wörterbuch-Erweiterungen prüfen `color`, um zu entscheiden, ob Text „sichtbar" ist; ein direktes `transparent` kann übersprungen werden |
 | **Zweistufige Breitenkalibrierung** (adaptive Schriftgröße + letter-spacing) | Wörterbücher bilden „Mauskoordinate → Zeichenindex" ab. Stimmt die gerenderte Breite nicht mit der tatsächlichen überein, **driftet der Index kumulativ** |
-| **Halbbreite Leerzeichen → Vollbreite** in CJK-Text | OCR liefert oft halbbreite Leerzeichen (ca. 1/4 der Breite), wodurch alles danach verrutscht |
+| **Halbbreite Leerzeichen → Vollbreite** zwischen CJK-Zeichen | OCR liefert oft halbbreite Leerzeichen (ca. 1/4 der Breite); nur Leerzeichen zwischen zwei CJK-Zeichen werden verbreitert, sodass gemischter Code/Englisch beim Kopieren sauber bleibt |
 
 > ⚠️ **Verwenden Sie dafür kein `transform: scaleX`** — es stört das Maus-Hit-Testing und zerstört sowohl Textauswahl als auch Hover-Positionierung.
 
@@ -140,7 +140,7 @@ Dafür wurden drei Anpassungen vorgenommen:
 
 | Einschränkung | Details |
 |---|---|
-| Player-Oberfläche wird mit erkannt | Wir erfassen **komponierte Bildschirmpixel**, daher erscheinen Fortschrittsbalken und Button-Beschriftungen. Safari hat dieses Problem nicht |
+| Player-Oberfläche wird mit erkannt | Wir erfassen **komponierte Bildschirmpixel**, daher erscheinen sichtbare Fortschrittsbalken und Button-Beschriftungen (Tipp: per `Option+Shift+L` auslösen, damit die Steuerleiste ausgeblendet bleibt). Safari hat dieses Problem nicht |
 | DRM-Inhalte funktionieren nicht | Netflix und Ähnliches liefern schwarze Bilder |
 | Seltene Verschiebung um ein Zeichen | Kanji / Kana / Ziffern / Satzzeichen haben naturgemäß unterschiedliche Breiten |
 | Entwicklermodus-Hinweis | Chrome zeigt beim Start „Entwicklermodus-Erweiterungen deaktivieren" — ohne Auswirkung auf die Funktion |

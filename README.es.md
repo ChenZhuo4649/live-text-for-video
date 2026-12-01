@@ -103,7 +103,7 @@ A cambio, cada pausa ejecuta un reconocimiento (≈0,2–0,6 s), por eso está *
 | Texto denso de terminal | ✅ 72 % de 128 líneas perfectas |
 | Texto gris de bajo contraste | ❌ Falla — pero la confianza baja a 0,3, lo que permite detectar resultados dudosos |
 
-Tiempo: **0,5–1 s** en imágenes típicas; ~**1,1 s** en pantallas de terminal densas.
+Tiempo: **~0,2–0,5 s** en imágenes típicas con la conexión en caliente (se cierra automáticamente tras 45 s de inactividad); ~**0,5–1 s** en arranque en frío o pantallas de terminal densas.
 
 ---
 
@@ -130,7 +130,7 @@ Se hicieron tres adaptaciones:
 |---|---|
 | `color: #fff` + `-webkit-text-fill-color: transparent` | Algunas extensiones de diccionario usan `color` para decidir si el texto es «visible»; un `transparent` directo puede ignorarse |
 | **Calibración de ancho en dos pasos** (tamaño de fuente adaptativo + letter-spacing) | Los diccionarios asocian «coordenada del ratón → índice de carácter». Si el ancho renderizado no coincide con el real, el índice **se desvía de forma acumulativa** |
-| **Espacios de medio ancho → ancho completo** en texto CJK | El OCR suele devolver espacios de medio ancho (≈1/4 del ancho), desplazando todo lo que va después |
+| **Espacios de medio ancho → ancho completo** entre caracteres CJK | El OCR suele devolver espacios de medio ancho (≈1/4 del ancho); solo se amplían entre dos caracteres CJK para no alterar espacios de código o inglés al copiar |
 
 > ⚠️ **No uses `transform: scaleX` para esta calibración** — interfiere con el hit-testing del ratón y rompe tanto la selección como el posicionamiento al pasar el cursor.
 
@@ -140,7 +140,7 @@ Se hicieron tres adaptaciones:
 
 | Limitación | Detalle |
 |---|---|
-| También se reconoce la interfaz del reproductor | Capturamos **píxeles compuestos**, así que la barra de progreso y los textos de los botones salen en la captura. Safari no tiene este problema |
+| También se reconoce la interfaz del reproductor | Capturamos **píxeles compuestos**, así que la barra de progreso y los botones visibles salen en la captura (consejo: usa `Option+Shift+L` para no mover el ratón y evitar que aparezca la barra). Safari no tiene este problema |
 | El contenido con DRM no funciona | Netflix y similares generan fotogramas negros |
 | Raro desfase de un carácter | Kanji / kana / dígitos / puntuación tienen anchos intrínsecamente distintos |
 | Aviso del modo desarrollador | Chrome muestra «Desactivar extensiones del modo desarrollador» al arrancar — sin impacto en el funcionamiento |

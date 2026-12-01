@@ -202,7 +202,7 @@ video 暂停
 ## 卸载
 
 1. `chrome://extensions` → 找到 **Live Text for Video** → **移除**
-2. 删掉注册文件（按需，路径中的浏览器名可换成 Chromium / BraveSoftware/Brave-Browser / Microsoft Edge / Vivaldi 等）：
+2. 删掉注册文件（按需，路径中的浏览器名可换成 Chromium / Arc/User Data / BraveSoftware/Brave-Browser / Microsoft Edge / Vivaldi 等）：
 
 ```bash
 rm "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.livetext.videoocr.json"
@@ -242,7 +242,7 @@ live-text-for-video/
 │   ├── content.js                注入页面的主逻辑
 │   ├── content.css               小标与文本层样式
 │   ├── sw.js                     service worker（截图 + 转发）
-│   ├── popup.html / popup.js     语言切换面板
+│   ├── popup.html / popup.js     设置、快捷键与引擎状态面板
 │   └── icons/
 ├── poc/                          协议自测工具与测试图
 └── PoC-结果报告.md                识别质量的完整实测数据

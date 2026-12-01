@@ -103,7 +103,7 @@ En contrepartie, chaque pause lance une reconnaissance (≈ 0,2–0,6 s), donc c
 | Texte de terminal dense | ✅ 72 % des 128 lignes parfaites |
 | Texte gris à faible contraste | ❌ Échoue — mais la confiance tombe à 0,3, ce qui permet d'identifier les résultats douteux |
 
-Durée : **0,5 à 1 s** pour une image classique ; environ **1,1 s** pour un écran de terminal dense.
+Durée : **~0,2–0,5 s** pour une image classique via la connexion chaude (se ferme automatiquement après 45 s d'inactivité) ; environ **0,5–1 s** au démarrage à froid ou sur un écran de terminal dense.
 
 ---
 
@@ -130,7 +130,7 @@ Trois adaptations ont été faites pour cela :
 |---|---|
 | `color: #fff` + `-webkit-text-fill-color: transparent` | Certaines extensions de dictionnaire utilisent `color` pour juger si le texte est « visible » ; un `transparent` direct peut être ignoré |
 | **Calibrage de largeur en deux étapes** (taille de police adaptative + letter-spacing) | Les dictionnaires associent « coordonnée souris → index de caractère ». Si la largeur rendue diffère de la largeur réelle, l'index **dérive cumulativement** |
-| **Espaces demi-largeur → pleine largeur** dans le texte CJK | L'OCR renvoie souvent des espaces demi-largeur (environ 1/4 de la largeur), ce qui décale tout ce qui suit |
+| **Espaces demi-largeur → pleine largeur** entre caractères CJK | L'OCR renvoie souvent des espaces demi-largeur (environ 1/4 de la largeur) ; seuls les espaces entre deux caractères CJK sont élargis afin de préserver les espaces du code/anglais lors de la copie |
 
 > ⚠️ **N'utilisez pas `transform: scaleX` pour ce calibrage** — cela perturbe le hit-testing de la souris et casse la sélection à la souris ainsi que le positionnement au survol.
 
@@ -140,7 +140,7 @@ Trois adaptations ont été faites pour cela :
 
 | Limite | Détail |
 |---|---|
-| L'interface du lecteur est aussi reconnue | Nous capturons des **pixels composites**, donc la barre de progression et les libellés des boutons apparaissent. Safari n'a pas ce problème |
+| L'interface du lecteur est aussi reconnue | Nous capturons des **pixels composites**, donc la barre de progression et les boutons visibles apparaissent (astuce : utilisez `Option+Shift+L` pour ne pas déplacer la souris et garder la barre masquée). Safari n'a pas ce problème |
 | Contenu DRM inutilisable | Netflix et similaires donnent une image noire |
 | Rare décalage d'un caractère | Kanji / kana / chiffres / ponctuation ont des largeurs intrinsèquement différentes |
 | Avertissement du mode développeur | Chrome affiche « Désactiver les extensions du mode développeur » au démarrage — sans impact sur le fonctionnement |

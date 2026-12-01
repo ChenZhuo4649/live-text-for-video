@@ -202,7 +202,7 @@ Logs go to the **page's own console** (not the extension page): press `F12` on t
 ## Uninstall
 
 1. `chrome://extensions` → find **Live Text for Video** → **Remove**
-2. Delete the registration files (adjust the browser folder as needed — also check Chromium / BraveSoftware/Brave-Browser / Microsoft Edge / Vivaldi):
+2. Delete the registration files (adjust the browser folder as needed — also check Chromium / Arc/User Data / BraveSoftware/Brave-Browser / Microsoft Edge / Vivaldi):
 
 ```bash
 rm "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.livetext.videoocr.json"
@@ -242,7 +242,7 @@ live-text-for-video/
 │   ├── content.js                main injected logic
 │   ├── content.css               badge & text layer styles
 │   ├── sw.js                     service worker (screenshot + forwarding)
-│   ├── popup.html / popup.js     language switcher
+│   ├── popup.html / popup.js     settings, shortcut & live engine status panel
 │   └── icons/
 ├── poc/                          protocol self-test tool and sample images
 └── PoC-结果报告.md                full measured data behind the quality numbers

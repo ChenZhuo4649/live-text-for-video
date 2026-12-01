@@ -177,7 +177,7 @@ letterSpacing = (目標幅 - 自然幅) / (文字数 - 1)
 
 | 制限 | 説明 |
 |---|---|
-| プレイヤーの UI も認識される | **合成された画面ピクセル**を取得するため、プログレスバーやボタンの文字も写り込みます。Safari にはこの問題がありません（動画フレームそのものを使うため） |
+| プレイヤーの UI も認識される | **合成された画面ピクセル**を取得するため、表示中のプログレスバーやボタンの文字も写り込みます（コツ：`Option+Shift+L` で起動すればマウスを動かさずに済み、コントロールバーが出ません）。Safari にはこの問題がありません（動画フレームそのものを使うため） |
 | DRM コンテンツは不可 | Netflix などは黒いフレームになります |
 | まれに 1 文字分ずれる | 漢字 / かな / 数字 / 記号は本質的に幅が異なり、完全な整列は不可能です |
 | デベロッパーモードの通知 | Chrome の起動時に「デベロッパー モードの拡張機能を無効にする」という通知が出ます。定例の案内で、動作には影響しません |
@@ -201,7 +201,7 @@ letterSpacing = (目標幅 - 自然幅) / (文字数 - 1)
 ## アンインストール
 
 1. `chrome://extensions` → **Live Text for Video** → **削除**
-2. 登録ファイルを削除（ブラウザ名は Chromium / BraveSoftware/Brave-Browser / Microsoft Edge / Vivaldi などに読み替え）：
+2. 登録ファイルを削除（ブラウザ名は Chromium / Arc/User Data / BraveSoftware/Brave-Browser / Microsoft Edge / Vivaldi などに読み替え）：
 
 ```bash
 rm "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.livetext.videoocr.json"
@@ -241,7 +241,7 @@ live-text-for-video/
 │   ├── content.js                ページに注入されるメインロジック
 │   ├── content.css               アイコンとテキストレイヤーのスタイル
 │   ├── sw.js                     service worker（スクリーンショット + 転送）
-│   ├── popup.html / popup.js     言語切り替えパネル
+│   ├── popup.html / popup.js     設定・ショートカット・エンジン状態パネル
 │   └── icons/
 ├── poc/                          プロトコル自己テストツールとテスト画像
 └── PoC-结果报告.md                精度の実測データ全文
