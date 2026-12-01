@@ -563,7 +563,16 @@
     btn.classList.add('lt-show');
   }
 
+  function isContextValid() {
+    try {
+      return !!(chrome && chrome.runtime && chrome.runtime.id);
+    } catch (_) {
+      return false;
+    }
+  }
+
   function showBtn(v) {
+    if (!isContextValid()) return;
     activeVideo = v;
     wantBtn = true;
     // 主视频确定 / 换人 ⇒ 先前那趟识别（不管跑到哪一步）立刻作废
@@ -881,6 +890,12 @@
   async function runRecognize({ showHint = true, auto = false } = {}) {
     if (state === 'busy') return;
     if (!isUsable(activeVideo)) return;
+    // 扩展刚重载/更新时旧标签页的上下文会失效，静默收起小标，不弹红框也不报错
+    if (!isContextValid()) {
+      clearLayer();
+      hideBtn();
+      return;
+    }
 
     const v = activeVideo;
     // 领票：此刻的 taskToken 代表「当前有效」。之后一旦有人 +1，这张票就作废。
@@ -976,21 +991,16 @@
 
       const lines = (res.lines || []).filter((l) => l.conf >= MIN_CONF);
       if (!lines.length) {
-        // 识别过程本身正常，只是这一帧画面里没有文字：作为正常空结果处理，
-        // 不抛异常、不写 console.error，避免扩展「错误」页堆积误报红标。
+        // 识别过程本身正常，只是这一帧画面里没有文字：静默结束，
+        // 不抛异常、不写 console.error、也不弹提示胶囊打扰看片。
         state = 'idle';
         releaseBusy();
         btn.classList.remove('lt-busy', 'lt-active');
+        btn.title = auto ? DEFAULT_BTN_TITLE : '当前画面未识别到文字';
         console.log(
           '[Live Text] 当前画面未识别到文字，耗时 ' + res.elapsed_ms + 'ms ' +
           JSON.stringify(lastCropStats || {})
         );
-        if (!auto) {
-          btn.title = '当前画面未识别到文字';
-          showToast('画面里没有识别到文字', { duration: 2000 });
-        } else {
-          btn.title = DEFAULT_BTN_TITLE;
-        }
         return;
       }
 
@@ -1024,11 +1034,31 @@
       btn.title = '已识别 ' + lines.length + ' 处文字，鼠标移到画面上拖选即可复制';
       console.log('[Live Text] 识别到 ' + lines.length + ' 行，耗时 ' + res.elapsed_ms + 'ms');
     } catch (err) {
+      // 扩展已重载/更新导致旧页面上下文失效：静默收起，不弹红点也不报错
+      if (!isContextValid() || /Extension context invalidated/i.test(String(err))) {
+        state = 'idle';
+        releaseBusy();
+        clearLayer();
+        hideBtn();
+        return;
+      }
+
       // 过期任务的失败（例如中途用户切走标签页或恢复播放）不算当前故障，
       // 只打普通日志、不污染扩展「错误」页，也不更新界面。
       if (stale()) {
         releaseBusy();
         console.log('[Live Text] 识别任务已过期，忽略后续异常: token=' + token + ' 当前=' + taskToken, err);
+        return;
+      }
+
+      const msg = err && err.message ? err.message : String(err);
+
+      // 暂停自动识别出错时保持安静（不红点、不弹窗，避免看片时被打扰）
+      if (auto) {
+        console.log('[Live Text] 自动识别跳过:', msg);
+        btn.classList.remove('lt-busy');
+        state = 'idle';
+        releaseBusy();
         return;
       }
 
@@ -1063,12 +1093,10 @@
       //    扩展的「错误」页只把第一个参数字符串化，对象参数会显示成 [object Object]（实测踩过）。
       console.error('[Live Text] 诊断 ' + JSON.stringify(diag));
 
-      const msg = err && err.message ? err.message : String(err);
       btn.classList.remove('lt-busy');
       btn.classList.add('lt-error');
-      // 把错误写到 title 上供排障读取，同时弹轻量胶囊告诉用户具体原因
+      // 仅通过小标红点与 title 提示，不在画面上弹大号红条遮挡视频
       btn.title = '出错：' + msg + '｜' + JSON.stringify(diag);
-      showToast(msg, { isError: true, duration: 2600 });
       state = 'idle';
       releaseBusy();
       clearTimeout(errorTimer);

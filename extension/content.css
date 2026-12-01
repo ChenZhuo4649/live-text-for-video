@@ -191,8 +191,3 @@
   opacity: 1 !important;
   transform: translateY(0) !important;
 }
-
-#livetext-toast.lt-toast-error {
-  background: rgba(215, 42, 34, 0.92) !important;
-  border-color: rgba(255, 255, 255, 0.35) !important;
-}
