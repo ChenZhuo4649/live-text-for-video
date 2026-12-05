@@ -33,6 +33,42 @@ ok()   { printf "    \033[32m✓\033[0m %s\n" "$1"; }
 warn() { printf "    \033[33m!\033[0m %s\n" "$1"; }
 die()  { printf "\n\033[31m错误：%s\033[0m\n" "$1" >&2; exit 1; }
 
+# ---------- 候选浏览器 NativeMessagingHosts 目录 ----------
+ALWAYS_DIRS=(
+  "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+  "$HOME/Library/Application Support/Chromium/NativeMessagingHosts"
+  "$HOME/Library/Application Support/NativeMessagingHosts"
+)
+
+OPTIONAL_BASES=(
+  "$HOME/Library/Application Support/Google/Chrome Beta"
+  "$HOME/Library/Application Support/Google/Chrome Canary"
+  "$HOME/Library/Application Support/Arc/User Data"
+  "$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
+  "$HOME/Library/Application Support/Microsoft Edge"
+  "$HOME/Library/Application Support/Vivaldi"
+  "$HOME/Library/Application Support/com.operasoftware.Opera"
+  "$HOME/Library/Application Support/Citro Labs/ego lite"
+)
+
+if [ "${1:-}" = "--uninstall" ]; then
+  step "卸载 Native Messaging 注册"
+  removed=0
+  for d in "${ALWAYS_DIRS[@]}"; do
+    if [ -f "$d/$HOST_NAME.json" ] && rm -f "$d/$HOST_NAME.json" 2>/dev/null; then
+      removed=$((removed + 1))
+    fi
+  done
+  for base in "${OPTIONAL_BASES[@]}"; do
+    f="$base/NativeMessagingHosts/$HOST_NAME.json"
+    if [ -f "$f" ] && rm -f "$f" 2>/dev/null; then
+      removed=$((removed + 1))
+    fi
+  done
+  ok "已清理 ${removed} 处浏览器注册清单"
+  exit 0
+fi
+
 # ---------- 0. 环境检查 ----------
 step "检查环境"
 
@@ -52,6 +88,13 @@ PY="$(command -v python3 || true)"
 # ---------- 1. 准备后端 ----------
 step "准备 OCR 后端"
 
+# 先清除从网上下载携带的 quarantine 标记并确保可执行，再做自检 ——
+# 否则 Gatekeeper 会在 --help 自检时直接拦截预编译二进制，迫使无 swiftc 的用户安装失败
+if [ -f "$HOST_BIN" ]; then
+  xattr -d com.apple.quarantine "$HOST_BIN" 2>/dev/null || true
+  chmod +x "$HOST_BIN" 2>/dev/null || true
+fi
+
 need_build=1
 if [ -x "$HOST_BIN" ]; then
   if [ "$HOST_DIR/livetext-ocr.swift" -nt "$HOST_BIN" ]; then
@@ -68,16 +111,17 @@ if [ "$need_build" = "1" ]; then
   if ! command -v swiftc >/dev/null 2>&1; then
     die "需要编译后端但找不到 swiftc。请先执行：xcode-select --install"
   fi
+  BUILD_LOG="$(mktemp -t livetext-build.XXXXXX)"
   echo "    开始编译（首次约需 1~2 分钟）..."
-  if ! bash "$HOST_DIR/build.sh" > /tmp/livetext-build.log 2>&1; then
+  if ! bash "$HOST_DIR/build.sh" > "$BUILD_LOG" 2>&1; then
     echo "----- 编译输出（末尾 20 行）-----"
-    tail -20 /tmp/livetext-build.log
-    die "编译失败，完整日志见 /tmp/livetext-build.log"
+    tail -20 "$BUILD_LOG"
+    die "编译失败，完整日志见 $BUILD_LOG"
   fi
+  rm -f "$BUILD_LOG" 2>/dev/null || true
   ok "后端编译完成"
 fi
 
-# 从网上下载的文件会带 quarantine 标记，导致 macOS 拒绝执行
 xattr -d com.apple.quarantine "$HOST_BIN" 2>/dev/null || true
 chmod +x "$HOST_BIN"
 
@@ -101,26 +145,14 @@ PYEOF
 )"
 
 registered=0
-# Chrome / Chromium / 通用目录始终注册；其他浏览器仅在检测到对应数据目录存在时写入，避免凭空建目录
-for d in \
-  "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/Chromium/NativeMessagingHosts" \
-  "$HOME/Library/Application Support/NativeMessagingHosts"
-do
+# Chrome / Chromium / 通用目录始终注册；其他浏览器（含 Ego Lite）仅在检测到对应数据目录存在时写入，避免凭空建目录
+for d in "${ALWAYS_DIRS[@]}"; do
   if mkdir -p "$d" 2>/dev/null && printf '%s\n' "$MANIFEST_CONTENT" > "$d/$HOST_NAME.json" 2>/dev/null; then
     registered=$((registered + 1))
   fi
 done
 
-for base in \
-  "$HOME/Library/Application Support/Google/Chrome Beta" \
-  "$HOME/Library/Application Support/Google/Chrome Canary" \
-  "$HOME/Library/Application Support/Arc/User Data" \
-  "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" \
-  "$HOME/Library/Application Support/Microsoft Edge" \
-  "$HOME/Library/Application Support/Vivaldi" \
-  "$HOME/Library/Application Support/com.operasoftware.Opera"
-do
+for base in "${OPTIONAL_BASES[@]}"; do
   if [ -d "$base" ]; then
     d="$base/NativeMessagingHosts"
     if mkdir -p "$d" 2>/dev/null && printf '%s\n' "$MANIFEST_CONTENT" > "$d/$HOST_NAME.json" 2>/dev/null; then

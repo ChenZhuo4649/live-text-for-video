@@ -64,7 +64,7 @@ chmod +x "$OUT"
 echo
 echo "==> 产物: $(pwd)/$OUT"
 lipo -info "$OUT" | sed 's/^/    /'
-otool -l "$OUT" 2>/dev/null | grep -A3 LC_BUILD_VERSION | grep minos | sed 's/^/    要求 /'
+(otool -l "$OUT" 2>/dev/null | grep -A3 LC_BUILD_VERSION | grep minos | sed 's/^/    要求 /') || true
 echo
 echo "==> 自检"
 ./"$OUT" --help | head -4

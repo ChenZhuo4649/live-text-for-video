@@ -24,6 +24,7 @@ let hostLogger = Logger(subsystem: "com.livetext.videoocr", category: "host")
 let hostLogPath: String = (NSHomeDirectory() as NSString)
     .appendingPathComponent("Library/Logs/livetext-host.log")
 let maxLogBytes: UInt64 = 256 * 1024
+let verboseFileLog: Bool = ProcessInfo.processInfo.environment["LIVETEXT_DEBUG"] == "1"
 
 func appendBoundedLog(_ s: String) {
     let line = "[\(Date())] \(s)\n"
@@ -38,7 +39,7 @@ func appendBoundedLog(_ s: String) {
     }
     if let fh = FileHandle(forWritingAtPath: hostLogPath) {
         fh.seekToEndOfFile()
-        fh.write(data)
+        try? fh.write(contentsOf: data)
         try? fh.close()
     } else {
         try? data.write(to: URL(fileURLWithPath: hostLogPath))
@@ -46,6 +47,11 @@ func appendBoundedLog(_ s: String) {
 }
 
 func trace(_ s: String) {
+    hostLogger.log("\(s, privacy: .public)")
+    if verboseFileLog { appendBoundedLog(s) }
+}
+
+func logEvent(_ s: String) {
     hostLogger.log("\(s, privacy: .public)")
     appendBoundedLog(s)
 }
@@ -93,7 +99,8 @@ func loadCGImage(_ path: String) -> CGImage? {
 }
 
 func stderr(_ s: String) {
-    FileHandle.standardError.write(s.data(using: .utf8)!)
+    guard let data = s.data(using: .utf8) else { return }
+    _ = writeAll(STDERR_FILENO, data)
 }
 
 // MARK: - OCR
@@ -139,7 +146,6 @@ func runOCR(_ cg: CGImage, langs: [String], fast: Bool) -> (lines: [Line], error
         // 同一个「识别失败」在日志里分不清是内存不足、语言包缺失还是图坏了。
         let ns = error as NSError
         let msg = "Vision 识别失败（\(ns.domain) #\(ns.code)）：\(error.localizedDescription)"
-        stderr(msg + "\n")
         return ([], msg)
     }
 
@@ -257,74 +263,111 @@ func readMessage() -> [String: Any]? {
     return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
 }
 
+// Chrome Native Messaging 后端回包硬上限为 1 MB
+let maxNativeResponseBytes = 1_000_000
+// 防止高压缩畸形图解码后 OOM
+let maxImageEdgePx = 8192
+let maxImagePixels = 32_000_000
+
+func sanitizeFinite(_ v: Double) -> Double {
+    return v.isFinite ? v : 0.0
+}
+
 @discardableResult
 func sendMessage(_ obj: [String: Any]) -> Bool {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return false }
+    guard JSONSerialization.isValidJSONObject(obj),
+          let data = try? JSONSerialization.data(withJSONObject: obj) else {
+        return false
+    }
+    if data.count > maxNativeResponseBytes {
+        let errObj: [String: Any] = ["ok": false, "error": "OCR 结果超过 Native Messaging 1MB 回包上限"]
+        guard let errData = try? JSONSerialization.data(withJSONObject: errObj) else { return false }
+        var errLen = UInt32(errData.count).littleEndian
+        let errHdr = Data(bytes: &errLen, count: 4)
+        return writeAll(STDOUT_FILENO, errHdr) && writeAll(STDOUT_FILENO, errData)
+    }
     var len = UInt32(data.count).littleEndian
     let header = Data(bytes: &len, count: 4)
     return writeAll(STDOUT_FILENO, header) && writeAll(STDOUT_FILENO, data)
 }
 
+// 热路径仅写轻量 os.Logger（零同步磁盘 I/O）；仅生命周期/错误或开启 LIVETEXT_DEBUG=1 时落盘
 func dbg(_ s: String) {
     hostLogger.log("\(s, privacy: .public)")
-    appendBoundedLog(s)
+    if verboseFileLog { appendBoundedLog(s) }
 }
 
 func runStdioMode() {
-    dbg("stdio 模式启动 pid=\(ProcessInfo.processInfo.processIdentifier)")
+    logEvent("stdio 模式启动 pid=\(ProcessInfo.processInfo.processIdentifier)")
 
-    while let msg = readMessage() {
-        if (msg["ping"] as? Bool) == true {
-            if !sendMessage(["ok": true, "pong": true]) { break }
-            continue
-        }
+    // 每次请求包裹在独立的 autoreleasepool 中，立即回收 JSONSerialization / Vision / CoreML 的自动释放对象，
+    // 防止常驻进程在连续 OCR 期间内存持续上涨。
+    while true {
+        let shouldContinue: Bool = autoreleasepool {
+            guard let msg = readMessage() else { return false }
 
-        let rawLangs = msg["langs"] as? [String]
-        let langs = (rawLangs?.isEmpty == false) ? rawLangs! : ["auto"]
-        dbg("收到消息 langs=\(langs)")
-
-        guard let b64 = msg["png"] as? String,
-              let pngData = Data(base64Encoded: b64),
-              let cg = cgImageFromData(pngData) else {
-            dbg("图片解码失败")
-            if !sendMessage(["ok": false, "error": "缺少 png 字段，或图片解码失败"]) { break }
-            continue
-        }
-
-        dbg("收到图片 \(pngData.count) 字节 \(cg.width)x\(cg.height)")
-
-        let t0 = Date()
-        let (lines, ocrErr) = runOCR(cg, langs: langs, fast: false)
-        let ms = Int(Date().timeIntervalSince(t0) * 1000)
-
-        // ⚠️ 识别失败必须回 ok:false，不能回 ok:true + 空行。
-        //    否则上层只能看到「0 行」，再被翻译成「画面里没有识别到文字」，
-        //    —— 用户会以为是自己截的那帧没字，其实是 Vision 根本没跑成功。
-        if let e = ocrErr {
-            dbg("Vision 失败: \(e)")
-            if !sendMessage(["ok": false, "elapsed_ms": ms, "error": e]) { break }
-            continue
-        }
-
-        dbg("识别完成 \(lines.count) 行 \(ms)ms")
-
-        let ok = sendMessage([
-            "ok": true,
-            "elapsed_ms": ms,
-            "count": lines.count,
-            "lines": lines.map {
-                ["text": $0.text, "x": $0.x, "y": $0.y,
-                 "w": $0.w, "h": $0.h, "conf": $0.conf] as [String: Any]
+            if (msg["ping"] as? Bool) == true {
+                return sendMessage(["ok": true, "pong": true])
             }
-        ])
-        if !ok {
-            dbg("stdout 写入失败（浏览器已断开）")
-            break
+
+            let rawLangs = msg["langs"] as? [String]
+            let langs = (rawLangs?.isEmpty == false) ? rawLangs! : ["auto"]
+            dbg("收到消息 langs=\(langs)")
+
+            guard let b64 = msg["png"] as? String,
+                  let pngData = Data(base64Encoded: b64),
+                  let cg = cgImageFromData(pngData) else {
+                logEvent("图片解码失败")
+                return sendMessage(["ok": false, "error": "缺少 png 字段，或图片解码失败"])
+            }
+
+            if cg.width <= 0 || cg.height <= 0
+                || cg.width > maxImageEdgePx || cg.height > maxImageEdgePx
+                || cg.width * cg.height > maxImagePixels {
+                logEvent("图片尺寸超限 \(cg.width)x\(cg.height)")
+                return sendMessage(["ok": false, "error": "图片尺寸超过安全上限（\(cg.width)x\(cg.height)）"])
+            }
+
+            dbg("收到图片 \(pngData.count) 字节 \(cg.width)x\(cg.height)")
+
+            let t0 = Date()
+            let (lines, ocrErr) = runOCR(cg, langs: langs, fast: false)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+
+            // ⚠️ 识别失败必须回 ok:false，不能回 ok:true + 空行。
+            //    否则上层只能看到「0 行」，再被翻译成「画面里没有识别到文字」，
+            //    —— 用户会以为是自己截的那帧没字，其实是 Vision 根本没跑成功。
+            if let e = ocrErr {
+                logEvent("Vision 失败: \(e)")
+                return sendMessage(["ok": false, "elapsed_ms": ms, "error": e])
+            }
+
+            dbg("识别完成 \(lines.count) 行 \(ms)ms")
+
+            let ok = sendMessage([
+                "ok": true,
+                "elapsed_ms": ms,
+                "count": lines.count,
+                "lines": lines.map {
+                    ["text": $0.text,
+                     "x": sanitizeFinite($0.x),
+                     "y": sanitizeFinite($0.y),
+                     "w": sanitizeFinite($0.w),
+                     "h": sanitizeFinite($0.h),
+                     "conf": sanitizeFinite($0.conf)] as [String: Any]
+                }
+            ])
+            if !ok {
+                logEvent("stdout 写入失败（浏览器已断开）")
+                return false
+            }
+            dbg("已回复")
+            return true
         }
-        dbg("已回复")
+        if !shouldContinue { break }
     }
 
-    dbg("stdin EOF 或连接关闭，退出")
+    logEvent("stdin EOF 或连接关闭，退出")
 }
 
 // MARK: - 参数
@@ -386,8 +429,10 @@ case "-h", "--help", "help":
     exit(0)
 
 case "langs":
-    if let langs = try? VNRecognizeTextRequest.supportedRecognitionLanguages(
-        for: .accurate, revision: VNRecognizeTextRequestRevision3) {
+    let langReq = VNRecognizeTextRequest()
+    langReq.recognitionLevel = .accurate
+    langReq.revision = VNRecognizeTextRequestRevision3
+    if let langs = try? langReq.supportedRecognitionLanguages() {
         print(langs.joined(separator: "\n"))
     } else {
         stderr("取语言列表失败\n")

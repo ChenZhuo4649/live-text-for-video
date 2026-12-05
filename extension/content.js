@@ -43,7 +43,7 @@
     );
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'sync') return;
-      if (changes.langs && Array.isArray(changes.langs.newValue)) {
+      if (changes.langs && Array.isArray(changes.langs.newValue) && changes.langs.newValue.length) {
         LANGS = changes.langs.newValue;
         // 切换识别语言时，若当前正停在已识别的暂停画面，直接用新语言刷新文字层，免去手动二次点击
         if (state === 'active') {
@@ -149,8 +149,20 @@
     });
   }
 
+  // 等两帧让 visibility:hidden 完成绘制；附加 150ms 超时兜底，
+  // 避免后台标签页或离屏跨源 iframe 暂停 rAF 时将 hiddenCount/busy 永久挂死。
   const nextFrame = () =>
-    new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 150);
+      requestAnimationFrame(() => requestAnimationFrame(done));
+    });
 
   // 小标 / 文字层该往哪儿挂。
   //
@@ -179,12 +191,35 @@
     return !!v && v.isConnected && v.videoWidth > 0 && v.videoHeight > 0;
   }
 
-  // 判断视频是否已处于自然播完态（含播放器在播完前 0.5s 内触发暂停/结尾页的临界态）。
-  // 播完态下绝不触发「暂停时自动识别」，避免对结尾推荐页做 OCR 干扰「取消连播」等交互。
+  // 区分「严格自然播完（v.ended）」与「末尾 0.5s 临界态」：
+  //   - isStrictlyEnded：真播完 ⇒ 清理文字层并收起小标
+  //   - isVideoEnded：含末尾 0.5s 临界态 ⇒ 仅抑制「暂停自动识别」，但仍保留手动小标（支持定格末帧与有限时长直播流）
+  function isStrictlyEnded(v) {
+    return !!v && !!v.ended;
+  }
+
   function isVideoEnded(v) {
     if (!v) return false;
     if (v.ended) return true;
     return Number.isFinite(v.duration) && v.duration > 1 && v.currentTime >= v.duration - 0.5;
+  }
+
+  // 检查元素或其祖先链在视觉上是否完全不可见（opacity≈0 / visibility:hidden / display:none）。
+  // 注意：进入全屏（Top Layer）后，fullscreenElement 之外的祖先节点不影响顶层渲染（如祖先 opacity），
+  // 因此沿链向上检查时在到达 fullscreenElement 后即停止。
+  function isVisuallyTransparent(el, minOpacity = 0.05) {
+    if (!el || el.nodeType !== 1) return false;
+    const fs = document.fullscreenElement || document.webkitFullscreenElement || null;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+      const op = parseFloat(cs.opacity);
+      if (!Number.isNaN(op) && op < minOpacity) return true;
+      if (fs && cur === fs) break;
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null;
+    }
+    return false;
   }
 
   // 页面上不止一个 <video>：B 站把鼠标移到推荐视频上会自动预览播放，
@@ -214,8 +249,28 @@
     return false;
   }
 
+  // 穿透开放与闭合 Shadow DOM（Chrome 扩展内容脚本可使用 chrome.dom.openOrClosedShadowRoot）
+  function getShadowRoot(el) {
+    if (!el) return null;
+    if (el.shadowRoot) return el.shadowRoot;
+    try {
+      if (
+        typeof chrome !== 'undefined' &&
+        chrome.dom &&
+        typeof chrome.dom.openOrClosedShadowRoot === 'function'
+      ) {
+        return chrome.dom.openOrClosedShadowRoot(el);
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function isMainVideo(v) {
     if (!isUsable(v)) return false;
+    // 画中画（PiP）状态下页面内原 <video> 区域仅渲染黑色占位符，不应弹小标或自动识别
+    if (document.pictureInPictureElement === v) return false;
+    // 排除隐藏或近透明的 <video>（既防误识别不可见节点，也阻止恶意页面用透明 video 叠在跨源 iframe 上窃取画面）
+    if (isVisuallyTransparent(v, 0.2)) return false;
     // 若页面处于全屏态，全屏元素之外的视频完全被 top layer 遮挡，绝不能判为主视频
     const fs = document.fullscreenElement || document.webkitFullscreenElement || null;
     if (fs && !containsDeep(fs, v)) return false;
@@ -242,22 +297,27 @@
 
   // 元素的**内容盒**（扣掉 border + padding）。object-fit 参考的就是这个盒子，
   // 而不是 getBoundingClientRect() 给的边框盒。
+  // 当元素或其祖先存在 CSS transform: scale(...) 时，按视觉尺寸与布局尺寸之比折算 border/padding。
   function contentBoxRect(el, borderRect) {
     const cs = getComputedStyle(el);
     const num = (p) => parseFloat(cs.getPropertyValue(p)) || 0;
-    const bl = num('border-left-width');
-    const br = num('border-right-width');
-    const bt = num('border-top-width');
-    const bb = num('border-bottom-width');
-    const pl = num('padding-left');
-    const pr = num('padding-right');
-    const pt = num('padding-top');
-    const pb = num('padding-bottom');
+    const scaleX = el.offsetWidth > 0 ? borderRect.width / el.offsetWidth : 1;
+    const scaleY = el.offsetHeight > 0 ? borderRect.height / el.offsetHeight : 1;
+    const bl = num('border-left-width') * scaleX;
+    const br = num('border-right-width') * scaleX;
+    const bt = num('border-top-width') * scaleY;
+    const bb = num('border-bottom-width') * scaleY;
+    const pl = num('padding-left') * scaleX;
+    const pr = num('padding-right') * scaleX;
+    const pt = num('padding-top') * scaleY;
+    const pb = num('padding-bottom') * scaleY;
     return {
       x: borderRect.left + bl + pl,
       y: borderRect.top + bt + pt,
       w: Math.max(0, borderRect.width - bl - br - pl - pr),
       h: Math.max(0, borderRect.height - bt - bb - pt - pb),
+      scaleX,
+      scaleY,
     };
   }
 
@@ -322,10 +382,10 @@
       cw = vw * s;
       ch = vh * s;
     } else if (fit === 'none') {
-      cw = vw; // 原始像素尺寸，不缩放
-      ch = vh;
+      cw = vw * box.scaleX; // 原始像素尺寸（同步叠加祖先 CSS 缩放）
+      ch = vh * box.scaleY;
     } else if (fit === 'scale-down') {
-      const s = Math.min(sContain, 1); // contain 与 none 里取更小的那个
+      const s = Math.min(sContain, Math.min(box.scaleX, box.scaleY)); // contain 与 none 里取更小的那个
       cw = vw * s;
       ch = vh * s;
     } else {
@@ -359,6 +419,11 @@
   }
 
   // ---------- 跨 frame 坐标换算（支持同源及跨源嵌套 <iframe> 播放器） ----------
+  //
+  // 安全设计：跨源场景下**绝不**通过 window.postMessage 回传坐标（页面 JS 可拦截伪造或跨源探测）。
+  // 子 frame 通过 chrome.runtime 向 sw.js 申请一次性随机 nonce，再将 nonce postMessage 给 window.parent；
+  // 父 frame 的 content.js 定位真实 iframe 后，经扩展隔离通道（chrome.runtime.sendMessage）把矩形直接上报给 sw.js，
+  // 由 sw.js 校验 frameId/tabId 并逐级累加后返回给子 frame。页面 JS 既无法伪造响应，也无法探测扩展存在。
 
   function findIframeBySource(srcWin, root = document) {
     const frames = root.querySelectorAll('iframe');
@@ -367,52 +432,34 @@
     }
     const all = root.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
-      if (all[i].shadowRoot) {
-        const hit = findIframeBySource(srcWin, all[i].shadowRoot);
+      const sr = getShadowRoot(all[i]);
+      if (sr) {
+        const hit = findIframeBySource(srcWin, sr);
         if (hit) return hit;
       }
     }
     return null;
   }
 
-  let offsetReqSeq = 0;
-  const pendingOffsetReqs = new Map();
-
   window.addEventListener('message', (ev) => {
     const d = ev.data;
     if (!d || typeof d !== 'object') return;
+    if (typeof d.__ltFrameNonce !== 'string' || !d.__ltFrameNonce) return;
+    if (!ev.source || ev.source === window) return;
+    if (!isContextValid()) return;
 
-    // 子 frame 收到父 frame 回传的顶层偏移
-    if (d.__ltOffsetRes && pendingOffsetReqs.has(d.__ltOffsetRes)) {
-      const cb = pendingOffsetReqs.get(d.__ltOffsetRes);
-      pendingOffsetReqs.delete(d.__ltOffsetRes);
-      cb(d);
-      return;
-    }
+    const iframe = findIframeBySource(ev.source);
+    if (!iframe || isVisuallyTransparent(iframe, 0.2)) return;
 
-    // 父 frame 响应子 frame 的顶层偏移查询
-    if (d.__ltOffsetReq && ev.source && ev.source !== window) {
-      const iframe = findIframeBySource(ev.source);
-      if (!iframe) return;
-      const box = contentBoxRect(iframe, iframe.getBoundingClientRect());
-      getFrameOffsetToTop().then((parentInfo) => {
-        if (!parentInfo.ok) {
-          ev.source.postMessage({ __ltOffsetRes: d.__ltOffsetReq, ok: false }, '*');
-          return;
-        }
-        const ox = parentInfo.ox + box.x;
-        const oy = parentInfo.oy + box.y;
-        // 将父级的视口裁切范围继续与本 iframe 边界求交
-        const clipL = Math.max(parentInfo.clipL, ox);
-        const clipT = Math.max(parentInfo.clipT, oy);
-        const clipR = Math.min(parentInfo.clipR, ox + box.w);
-        const clipB = Math.min(parentInfo.clipB, oy + box.h);
-        ev.source.postMessage(
-          { __ltOffsetRes: d.__ltOffsetReq, ok: true, ox, oy, clipL, clipT, clipR, clipB },
-          '*'
-        );
+    const box = contentBoxRect(iframe, iframe.getBoundingClientRect());
+    try {
+      chrome.runtime.sendMessage({
+        type: 'frame-offset-report',
+        nonce: d.__ltFrameNonce,
+        box,
+        viewport: { w: window.innerWidth, h: window.innerHeight },
       });
-    }
+    } catch (_) {}
   });
 
   function getFrameOffsetToTop() {
@@ -421,18 +468,20 @@
         ok: true,
         ox: 0,
         oy: 0,
+        scaleX: 1,
+        scaleY: 1,
         clipL: 0,
         clipT: 0,
         clipR: window.innerWidth,
         clipB: window.innerHeight,
+        topW: window.innerWidth,
+        topH: window.innerHeight,
       });
     }
 
-    // 快速通道：同源嵌套直接沿 frameElement 向上累加，0 异步开销
+    // 快速通道：同源嵌套直接沿 frameElement 向上累加（含每级 iframe 缩放因子），0 异步开销
     try {
       let win = window;
-      let ox = 0;
-      let oy = 0;
       const boxes = [];
       let sameOriginOk = true;
       while (win !== window.top) {
@@ -441,51 +490,52 @@
           sameOriginOk = false;
           break;
         }
-        const box = contentBoxRect(fe, fe.getBoundingClientRect());
-        boxes.push(box);
-        ox += box.x;
-        oy += box.y;
+        boxes.push(contentBoxRect(fe, fe.getBoundingClientRect()));
         win = win.parent;
       }
       if (sameOriginOk) {
+        const topW = window.top.innerWidth;
+        const topH = window.top.innerHeight;
+        let ox = 0;
+        let oy = 0;
+        let scaleX = 1;
+        let scaleY = 1;
         let clipL = 0;
         let clipT = 0;
-        let clipR = window.top.innerWidth;
-        let clipB = window.top.innerHeight;
-        let accX = 0;
-        let accY = 0;
+        let clipR = topW;
+        let clipB = topH;
         for (let i = boxes.length - 1; i >= 0; i--) {
-          accX += boxes[i].x;
-          accY += boxes[i].y;
-          clipL = Math.max(clipL, accX);
-          clipT = Math.max(clipT, accY);
-          clipR = Math.min(clipR, accX + boxes[i].w);
-          clipB = Math.min(clipB, accY + boxes[i].h);
+          const b = boxes[i];
+          ox += b.x * scaleX;
+          oy += b.y * scaleY;
+          const bw = b.w * scaleX;
+          const bh = b.h * scaleY;
+          clipL = Math.max(clipL, ox);
+          clipT = Math.max(clipT, oy);
+          clipR = Math.min(clipR, ox + bw);
+          clipB = Math.min(clipB, oy + bh);
+          scaleX *= b.scaleX || 1;
+          scaleY *= b.scaleY || 1;
         }
-        return Promise.resolve({ ok: true, ox, oy, clipL, clipT, clipR, clipB });
+        return Promise.resolve({
+          ok: true,
+          ox,
+          oy,
+          scaleX,
+          scaleY,
+          clipL,
+          clipT,
+          clipR,
+          clipB,
+          topW,
+          topH,
+        });
       }
     } catch (_) {
-      // 跨源时回退到 postMessage 链路
+      // 跨源时回退到 sw.js 隔离中转链路
     }
 
-    return new Promise((resolve) => {
-      const id = 'lt_' + ++offsetReqSeq + '_' + Math.random().toString(36).slice(2);
-      const timer = setTimeout(() => {
-        pendingOffsetReqs.delete(id);
-        resolve({ ok: false });
-      }, 300);
-      pendingOffsetReqs.set(id, (res) => {
-        clearTimeout(timer);
-        resolve(res && res.ok ? res : { ok: false });
-      });
-      try {
-        window.parent.postMessage({ __ltOffsetReq: id }, '*');
-      } catch (_) {
-        clearTimeout(timer);
-        pendingOffsetReqs.delete(id);
-        resolve({ ok: false });
-      }
-    });
+    return sendMsg({ type: 'get-frame-offset' });
   }
 
   // ---------- 轻量提示胶囊 ----------
@@ -586,12 +636,21 @@
     }
   }
 
+  // 统一作废所有在途识别任务并立即释放 busy 锁 ——
+  // 旧任务返回时会通过 `token !== taskToken` / `busyToken !== token` 自行退出，绝不会干扰随后启动的新任务。
+  function invalidateTasks() {
+    taskToken++;
+    busyToken = -1;
+    if (state === 'busy') state = 'idle';
+    if (btn) btn.classList.remove('lt-busy');
+  }
+
   function showBtn(v) {
     if (!isContextValid()) return;
     activeVideo = v;
     wantBtn = true;
-    // 主视频确定 / 换人 ⇒ 先前那趟识别（不管跑到哪一步）立刻作废
-    taskToken++;
+    // 主视频确定 / 换人 ⇒ 先前那趟识别（不管跑到哪一步）立刻作废并解锁
+    invalidateTasks();
     // 主视频换人了 ⇒ 旧视频留下的文字层立刻撤掉。
     // 必须放在 activeVideo 赋值**之后**：判据就是「层的主人 ≠ 当前主视频」。
     dropStaleLayer();
@@ -617,6 +676,7 @@
 
   function hideBtn() {
     wantBtn = false;
+    cancelFallbackPlay();
     clearBtnError();
     if (btn) btn.classList.remove('lt-show', 'lt-busy', 'lt-active');
     if (state !== 'busy') state = 'idle';
@@ -645,6 +705,7 @@
   }
 
   function clearLayer() {
+    cancelFallbackPlay();
     if (layer && layer.isConnected) layer.remove();
     layer = null;
     layerVideo = null;
@@ -661,7 +722,7 @@
   // 当主视频被 SPA 路由/弹窗从 DOM 移除（且未触发 emptied）时，回收残留按钮和文字层。
   function cleanupDetachedVideo() {
     if (!activeVideo || isUsable(activeVideo)) return;
-    taskToken++;
+    invalidateTasks();
     cancelAutoRecognize();
     clearLayer();
     hideBtn();
@@ -695,17 +756,40 @@
   async function cropToBase64(dataUrl, f) {
     const img = await loadImage(dataUrl);
     const dpr = window.devicePixelRatio || 1;
-    // 源矩形按截图的实际像素范围夹紧。
-    // frameRect 已经和视口求过交，正常情况这里不会触发；但布局抖动（视频贴边、全屏切换中途、
-    // 分数 dpr 的取整误差）仍可能让它越界 1px，而 drawImage 一旦拿到负的/超界的源坐标，
-    // 会把**画面之外的东西**一起画进来 —— 实测出现过裁到页面顶部导航、OCR 认出一堆无关文字。
-    // 这一层是兜底：宁可少裁一像素，也不要把不相干的画面喂给 OCR。
     const maxW = img.naturalWidth;
     const maxH = img.naturalHeight;
-    const sx = Math.max(0, Math.min(maxW - 1, Math.round(f.x * dpr)));
-    const sy = Math.max(0, Math.min(maxH - 1, Math.round(f.y * dpr)));
-    const sw = Math.max(1, Math.min(maxW - sx, Math.round(f.w * dpr)));
-    const sh = Math.max(1, Math.min(maxH - sy, Math.round(f.h * dpr)));
+
+    // 适配 macOS 触控板双指捏合缩放（visualViewport.scale > 1）：
+    // captureVisibleTab 截取的是 visualViewport 区域，而非 layout viewport。
+    const vv = window === window.top && window.visualViewport ? window.visualViewport : null;
+    const isPinchZoomed = !!(vv && vv.scale > 1.01 && vv.width > 0 && vv.height > 0);
+    const vpOx = isPinchZoomed ? vv.offsetLeft : 0;
+    const vpOy = isPinchZoomed ? vv.offsetTop : 0;
+    const rx = isPinchZoomed ? maxW / vv.width : dpr;
+    const ry = isPinchZoomed ? maxH / vv.height : dpr;
+
+    // 源矩形按截图的实际像素范围夹紧，并把夹紧后**真实裁切到的顶层 CSS 矩形**回传给调用方，
+    // 这样即使非叠层滚动条/边缘取整切掉了十几像素，文字层也能 1:1 对齐而不会横向拉伸错位。
+    const rawL = Math.round((f.x - vpOx) * rx);
+    const rawT = Math.round((f.y - vpOy) * ry);
+    const rawR = Math.round((f.x + f.w - vpOx) * rx);
+    const rawB = Math.round((f.y + f.h - vpOy) * ry);
+    const sx = Math.max(0, Math.min(maxW, rawL));
+    const sy = Math.max(0, Math.min(maxH, rawT));
+    const ex = Math.max(sx, Math.min(maxW, rawR));
+    const ey = Math.max(sy, Math.min(maxH, rawB));
+    const sw = ex - sx;
+    const sh = ey - sy;
+    if (sw < 2 || sh < 2) {
+      throw new Error('当前视频画面不在可见截图区域内，请复位缩放或滚动后重试');
+    }
+
+    const actualRectTop = {
+      x: vpOx + sx / rx,
+      y: vpOy + sy / ry,
+      w: sw / rx,
+      h: sh / ry,
+    };
 
     // 4K/5K 高分屏下按比例封顶，Vision 返回归一化坐标不受影响，且大幅降低编码与 IPC 耗时
     const scale = Math.min(1, MAX_OCR_EDGE_PX / Math.max(sw, sh));
@@ -746,7 +830,10 @@
       lastCropStats = { 体检失败: String(e) };
     }
     // 使用高质量 JPEG（0.92）：PoC 实测压缩容忍度极高，相比无损 PNG 体积缩小 10 倍、编码快数倍
-    return c.toDataURL('image/jpeg', 0.92).split(',')[1];
+    return {
+      base64: c.toDataURL('image/jpeg', 0.92).split(',')[1],
+      actualRectTop,
+    };
   }
 
   // ---------- 文本层 ----------
@@ -766,8 +853,11 @@
     for (const s of spans) s.style.transition = 'none';
     el.classList.add('lt-hint');
     if (spans.length) {
+      // 等待两帧确保无过渡的首帧高亮先完成绘制，再恢复淡出过渡
       requestAnimationFrame(() => {
-        for (const s of spans) s.style.transition = '';
+        requestAnimationFrame(() => {
+          for (const s of spans) s.style.transition = '';
+        });
       });
     }
     clearTimeout(hintTimer);
@@ -780,8 +870,13 @@
   // 这样 Yomitan 这类日语词典扩展能扫描到这些文本节点，从而支持悬停查词。
   // video：这层文字是为哪个视频生成的。显式传进来而不是读 activeVideo ——
   //        识别是异步的，中途主视频可能已经换了人，按 activeVideo 记会把主人记错。
+  // keepCacheOnEmpty：重定位复排时若遇短暂全屏提示条把全部文字盖住，保留 OCR 缓存供稍后自动恢复。
   // 返回值：实际渲染出的 .lt-t 条数（若全部被视频上方的可点击控件避让过滤掉，返回 0 且不留空层）。
-  function renderLayer(lines, f, { showHint = true, video = null, rawAspect = 0, subRect = null } = {}) {
+  function renderLayer(
+    lines,
+    f,
+    { showHint = true, video = null, rawAspect = 0, subRect = null, keepCacheOnEmpty = false } = {}
+  ) {
     // 必须先移除旧层，避免旧 .lt-t 干扰后续 elementsFromPoint 命中检测
     if (layer && layer.isConnected) layer.remove();
     layer = null;
@@ -795,6 +890,26 @@
     }
 
     if (!visibleLines.length) {
+      if (keepCacheOnEmpty) {
+        // 仅暂时挂一个隐藏空壳保留缓存元数据，待短暂过渡浮层消退后再复排
+        const rootKeep = mountRoot();
+        if (rootKeep) {
+          const placeholder = document.createElement('div');
+          placeholder.id = 'livetext-layer';
+          placeholder.style.left = f.x + 'px';
+          placeholder.style.top = f.y + 'px';
+          placeholder.style.width = f.w + 'px';
+          placeholder.style.height = f.h + 'px';
+          placeholder.style.clipPath = 'inset(100%)';
+          rootKeep.appendChild(placeholder);
+          layer = placeholder;
+          layerVideo = targetVideo;
+          layerLines = lines;
+          layerAspect = rawAspect || aspectOf(f);
+          layerSubRect = subRect || { rx: 0, ry: 0, rw: 1, rh: 1 };
+        }
+        return 0;
+      }
       clearLayer();
       return 0;
     }
@@ -814,11 +929,14 @@
     el.style.width = f.w + 'px';
     el.style.height = f.h + 'px';
 
-    // 全屏时文字层挂在播放器容器内部，点击/拖选/双击文字块产生的 click / dblclick
-    // 绝不能冒泡给播放器（否则播放器会立刻恢复播放或退出全屏，把选区当场清掉）。
+    // 全屏时文字层挂在播放器容器内部，点击/拖选/双击文字块产生的事件
+    // 绝不能冒泡给播放器（否则播放器会立刻恢复播放、退出全屏或抢走拖拽焦点，把选区当场清掉）。
     // 这里只 stopPropagation，绝不 preventDefault —— 保留原生拖选、双击选词、右键复制。
     el.addEventListener('click', (ev) => ev.stopPropagation());
     el.addEventListener('dblclick', (ev) => ev.stopPropagation());
+    el.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    el.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    el.addEventListener('mouseup', (ev) => ev.stopPropagation());
 
     const pending = [];
 
@@ -836,7 +954,7 @@
 
       const wPx = l.w * f.w;
       const hPx = l.h * f.h;
-      const charCount = text.length;
+      const charCount = Array.from(text).length;
       const isVertical = hPx > wPx * 1.4 && charCount >= 2;
 
       s.dataset.ltTargetW = wPx.toFixed(1);
@@ -846,58 +964,66 @@
       s.style.height = hPx + 'px';
 
       if (isVertical) {
+        const initSize = Math.max(8, Math.min(wPx * 0.94, hPx / charCount));
         s.style.writingMode = 'vertical-rl';
         s.style.width = wPx + 'px';
         s.style.lineHeight = wPx + 'px';
-        s.style.fontSize = Math.max(8, Math.min(wPx * 0.94, hPx / charCount)).toFixed(2) + 'px';
+        s.style.fontSize = initSize.toFixed(2) + 'px';
+        pending.push({ node: s, targetSpan: hPx, curSize: initSize, n: charCount, vertical: true });
       } else {
         s.style.lineHeight = hPx + 'px';
         s.style.fontSize = hPx * 0.94 + 'px';
-        pending.push({ node: s, targetW: wPx, curSize: hPx * 0.94, n: charCount });
+        pending.push({ node: s, targetSpan: wPx, curSize: hPx * 0.94, n: charCount, vertical: false });
       }
 
       el.appendChild(s);
     }
 
     root.appendChild(el);
+    applyLayerClip(el, f, targetVideo);
     layer = el;
     layerVideo = targetVideo;
     layerLines = lines;
     layerAspect = rawAspect || aspectOf(f);
     layerSubRect = subRect || { rx: 0, ry: 0, rw: 1, rh: 1 };
 
-    // 批量校准渲染宽度：先统一读、再统一写，将 2N 次强制同步回流降为 2 次。
+    // 批量校准渲染跨度（横排校准宽、竖排校准高）：先统一读、再统一写，将 2N 次强制同步回流降为 2 次。
     // 这一步对词典扩展很关键：Yomitan 靠「鼠标坐标 → 字符序号」查词，
     // 若渲染宽度与画面上的实际文字宽度不符，字符序号会随位置累积偏移。
     // 用 letter-spacing 而不是 transform:scaleX —— 后者会干扰命中判定。
     requestAnimationFrame(() => {
       if (layer !== el) return;
-      const valid = pending.filter((item) => item.n >= 2 && item.targetW > 0 && item.curSize > 0);
+      const valid = pending.filter((item) => item.n >= 2 && item.targetSpan > 0 && item.curSize > 0);
       if (!valid.length) return;
 
-      // 阶段 1：批量读取自然宽度（1 次布局）
-      const widths0 = valid.map((item) => item.node.getBoundingClientRect().width);
+      const measureSpan = (item) => {
+        const r = item.node.getBoundingClientRect();
+        return item.vertical ? r.height : r.width;
+      };
+
+      // 阶段 1：批量读取自然跨度（1 次布局）
+      const spans0 = valid.map(measureSpan);
 
       // 阶段 2：批量写入反推字号
       for (let i = 0; i < valid.length; i++) {
-        const natural0 = widths0[i];
+        const natural0 = spans0[i];
         if (natural0 <= 0) continue;
         const item = valid[i];
-        const want = item.curSize * (item.targetW / natural0);
+        const want = item.curSize * (item.targetSpan / natural0);
         // 限制调整幅度，避免个别 OCR 误差把字号拉飞
         const clamped = Math.max(item.curSize * 0.6, Math.min(item.curSize * 1.7, want));
         item.node.style.fontSize = clamped.toFixed(2) + 'px';
       }
 
-      // 阶段 3：批量读取调整后的宽度（1 次布局）
-      const widths1 = valid.map((item) => item.node.getBoundingClientRect().width);
+      // 阶段 3：批量读取调整后的跨度（1 次布局）
+      const spans1 = valid.map(measureSpan);
 
       // 阶段 4：批量写入 letter-spacing 收尾
       for (let i = 0; i < valid.length; i++) {
-        const natural1 = widths1[i];
+        const natural1 = spans1[i];
         if (natural1 <= 0) continue;
         const item = valid[i];
-        const ls = (item.targetW - natural1) / (item.n - 1);
+        const ls = (item.targetSpan - natural1) / (item.n - 1);
         if (Math.abs(ls) <= 10) item.node.style.letterSpacing = ls.toFixed(2) + 'px';
       }
     });
@@ -954,6 +1080,7 @@
     let raw0 = rawFrameRect(v);
     let f = clipToViewport(raw0);
     let cropRectTop = f;
+    let cropFrameInfo = { ox: 0, oy: 0, scaleX: 1, scaleY: 1 };
 
     // 出错的现场数据，catch 里一起打出来。
     // 为什么要它：content script 的 console **会显示在扩展的「错误」页上**，
@@ -984,13 +1111,21 @@
         if (stale()) { releaseBusy(); return; }
         if (!topInfo.ok) throw new Error('无法定位内嵌播放器画面坐标');
 
-        // 将本帧内矩形换算为顶层标签页坐标，并与顶层视口求交（captureVisibleTab 截的是顶层可见区）
-        const tl = Math.max(f.x + topInfo.ox, topInfo.clipL);
-        const tt = Math.max(f.y + topInfo.oy, topInfo.clipT);
-        const tr = Math.min(f.x + f.w + topInfo.ox, topInfo.clipR);
-        const tb = Math.min(f.y + f.h + topInfo.oy, topInfo.clipB);
+        const fScaleX = Number.isFinite(topInfo.scaleX) && topInfo.scaleX > 0 ? topInfo.scaleX : 1;
+        const fScaleY = Number.isFinite(topInfo.scaleY) && topInfo.scaleY > 0 ? topInfo.scaleY : 1;
+        // 将本帧内矩形按外层 iframe 缩放因子换算为顶层标签页坐标，并与顶层视口求交
+        const tl = Math.max(f.x * fScaleX + topInfo.ox, topInfo.clipL);
+        const tt = Math.max(f.y * fScaleY + topInfo.oy, topInfo.clipT);
+        const tr = Math.min((f.x + f.w) * fScaleX + topInfo.ox, topInfo.clipR);
+        const tb = Math.min((f.y + f.h) * fScaleY + topInfo.oy, topInfo.clipB);
         cropRectTop = { x: tl, y: tt, w: Math.max(0, tr - tl), h: Math.max(0, tb - tt) };
-        f = { x: tl - topInfo.ox, y: tt - topInfo.oy, w: cropRectTop.w, h: cropRectTop.h };
+        f = {
+          x: (tl - topInfo.ox) / fScaleX,
+          y: (tt - topInfo.oy) / fScaleY,
+          w: cropRectTop.w / fScaleX,
+          h: cropRectTop.h / fScaleY,
+        };
+        cropFrameInfo = { ox: topInfo.ox, oy: topInfo.oy, scaleX: fScaleX, scaleY: fScaleY };
 
         if (raw0.w <= 0 || raw0.h <= 0 || cropRectTop.w <= 0 || cropRectTop.h <= 0) {
           throw new Error('无法获取当前视频画面区域');
@@ -1015,10 +1150,19 @@
       if (!cap.ok) throw new Error(cap.error);
       capBytes = (cap.dataUrl || "").length;
 
-      const png = await cropToBase64(cap.dataUrl, cropRectTop);
+      const cropped = await cropToBase64(cap.dataUrl, cropRectTop);
       if (stale()) { releaseBusy(); return; }
+      // 用实际裁切回推的顶层矩形同步修正本帧矩形 f，防止夹紧边缘时文字层错位拉伸
+      if (cropped.actualRectTop) {
+        f = {
+          x: (cropped.actualRectTop.x - cropFrameInfo.ox) / cropFrameInfo.scaleX,
+          y: (cropped.actualRectTop.y - cropFrameInfo.oy) / cropFrameInfo.scaleY,
+          w: cropped.actualRectTop.w / cropFrameInfo.scaleX,
+          h: cropped.actualRectTop.h / cropFrameInfo.scaleY,
+        };
+      }
 
-      const res = await sendMsg({ type: 'ocr', png: png, langs: LANGS });
+      const res = await sendMsg({ type: 'ocr', png: cropped.base64, langs: LANGS });
       if (stale()) { releaseBusy(); return; }
       if (!res.ok) throw new Error(res.error);
       ocrRawLines = (res.lines || []).length;
@@ -1237,11 +1381,11 @@
           runRecognize({ showHint: true });
           return;
         }
-        // 视频自然播完时浏览器也会触发 pause：不要当成用户暂停去自动识别结尾推荐页，
-        // 同时清理旧文字层与小标，避免干扰「取消连播」等结尾交互。
-        if (isVideoEnded(v)) {
+        // 视频严格自然播完（v.ended）时：清理旧文字层与小标，避免干扰「取消连播」等结尾交互。
+        // 若只是停在最后 0.5s 内或有限时长的 MSE 直播流（v.ended === false），仍保留手动小标，仅不自动识别。
+        if (isStrictlyEnded(v)) {
           if (activeVideo === v) {
-            taskToken++;
+            invalidateTasks();
             cancelAutoRecognize();
             clearLayer();
             hideBtn();
@@ -1249,10 +1393,12 @@
           return;
         }
         showBtn(v);
-        // 开了「暂停即识别」就顺手跑一次，不用再点小标。
+        // 开了「暂停即识别」就顺手跑一次，不用再点小标；末尾 0.5s 临界态跳过自动识别。
         // 这里**故意不先判 AUTO_ON_PAUSE**：开关值从 chrome.storage 异步读来，
         // 但 600ms 后定时器真正执行时才读一次 —— 那时值一定已经到位，更稳。
-        scheduleAutoRecognize(v);
+        if (!isVideoEnded(v)) {
+          scheduleAutoRecognize(v);
+        }
       },
       true
     );
@@ -1262,7 +1408,7 @@
       () => {
         if (shortcutPendingVideo === v) shortcutPendingVideo = null;
         if (activeVideo === v) {
-          taskToken++;
+          invalidateTasks();
           cancelAutoRecognize();
           clearLayer();
           hideBtn();
@@ -1281,16 +1427,24 @@
     // 两个收口条件，缺一不可：
     //   bootChecked —— 只补一次，否则后面 durationchange（切清晰度/直播）会反复重跑 OCR
     //   hasPlayed   —— 真播过之后的暂停有 pause 事件走正常流程，不该在这里重复触发
+    // 惰性视口观察器：首屏以下默认暂停的视频在滚入视口时自动补检一次，无离屏暂停视频时零创建
     let bootChecked = false;
     let hasPlayed = false;
     const checkAlreadyPaused = () => {
       if (bootChecked || hasPlayed) return;
-      if (!v.paused || !isMainVideo(v) || isVideoEnded(v)) return;
-      // 已经有正在服务的主视频时，后加载完元数据的次视频不能抢占焦点
-      if (activeVideo && activeVideo !== v && isUsable(activeVideo)) return;
+      if (!v.paused || !isUsable(v) || isStrictlyEnded(v)) return;
+      if (!isMainVideo(v)) {
+        watchOffscreenPausedVideo(v, checkAlreadyPaused);
+        return;
+      }
+      // 已经有正在视口内服务的活跃主视频时，次视频不抢占焦点（忽略已 display:none 或滚出视口的旧视频）
+      if (activeVideo && activeVideo !== v && isMainVideo(activeVideo)) return;
+      unwatchOffscreenPausedVideo(v);
       bootChecked = true;
       showBtn(v);
-      scheduleAutoRecognize(v);
+      if (!isVideoEnded(v)) {
+        scheduleAutoRecognize(v);
+      }
     };
     v.addEventListener('loadedmetadata', checkAlreadyPaused, true);
     v.addEventListener('durationchange', checkAlreadyPaused, true);
@@ -1298,13 +1452,37 @@
       setTimeout(checkAlreadyPaused, 400);
     }
 
+    // 画中画进入/退出处理：进入 PiP 后清理原页占位框上的按钮与文字层；退出后若仍暂停则恢复小标
+    v.addEventListener(
+      'enterpictureinpicture',
+      () => {
+        if (activeVideo === v) {
+          invalidateTasks();
+          cancelAutoRecognize();
+          clearLayer();
+          hideBtn();
+        }
+      },
+      true
+    );
+    v.addEventListener(
+      'leavepictureinpicture',
+      () => {
+        if (v.paused && isMainVideo(v) && !isStrictlyEnded(v)) {
+          showBtn(v);
+        }
+      },
+      true
+    );
+
     v.addEventListener(
       'play',
       () => {
         hasPlayed = true;
+        unwatchOffscreenPausedVideo(v);
         // 只有当前主视频播放才会让当前识别任务作废；其他视频的预览播放不能影响它。
         if (activeVideo === v) {
-          taskToken++;
+          invalidateTasks();
           cancelAutoRecognize();
           clearLayer();
           hideBtn();
@@ -1317,8 +1495,8 @@
       'seeking',
       () => {
         if (activeVideo !== v || !v.paused) return;
-        // 暂停态下拖动进度条 / 方向键切帧：旧帧文字层立刻作废
-        taskToken++;
+        // 暂停态下拖动进度条 / 方向键切帧：旧帧任务立刻作废并释放 busy 锁，避免新帧点击被吞
+        invalidateTasks();
         cancelAutoRecognize();
         clearLayer();
       },
@@ -1329,9 +1507,9 @@
       'seeked',
       () => {
         if (!v.paused || !isMainVideo(v)) return;
-        if (isVideoEnded(v)) {
+        if (isStrictlyEnded(v)) {
           if (activeVideo === v) {
-            taskToken++;
+            invalidateTasks();
             cancelAutoRecognize();
             clearLayer();
             hideBtn();
@@ -1340,17 +1518,17 @@
         }
         if (activeVideo === v) {
           if (state === 'active' || state === 'busy') {
-            taskToken++;
+            invalidateTasks();
             clearLayer();
           }
           // 从播完态拖回进度条时，恢复小标显示与暂停自动识别
           if (!wantBtn) showBtn(v);
-          scheduleAutoRecognize(v);
+          if (!isVideoEnded(v)) scheduleAutoRecognize(v);
         } else if (!activeVideo || !isUsable(activeVideo) || !isMainVideo(activeVideo)) {
           // 视频一直自动播放到播完、从未暂停过（activeVideo 尚未绑定），
           // 用户在播完态直接拖回进度条时也要恢复小标与自动识别。
           showBtn(v);
-          scheduleAutoRecognize(v);
+          if (!isVideoEnded(v)) scheduleAutoRecognize(v);
         }
       },
       true
@@ -1359,9 +1537,14 @@
     v.addEventListener(
       'emptied',
       () => {
+        // SPA 切集或切清晰度复用同一个 <video> 时，重置初始化标记，确保新片源暂停态可重新挂出小标
+        bootChecked = false;
+        hasPlayed = false;
+        unwatchOffscreenPausedVideo(v);
+        if (shortcutPendingVideo === v) shortcutPendingVideo = null;
         // 只有当前主视频源被清空，才作废当前识别任务。
         if (activeVideo === v) {
-          taskToken++;
+          invalidateTasks();
           cancelAutoRecognize();
           clearLayer();
           hideBtn();
@@ -1376,29 +1559,268 @@
     );
   }
 
-  // ---------- 扫描并绑定页面上的 video（含开放 Shadow DOM） ----------
+  // ---------- 首屏以下预暂停视频的惰性视口观察器 ----------
+  let offscreenPausedIO = null;
+  const offscreenPausedCallbacks = new WeakMap();
+
+  function watchOffscreenPausedVideo(v, cb) {
+    if (!v || typeof IntersectionObserver === 'undefined') return;
+    if (offscreenPausedCallbacks.has(v)) return;
+    if (!offscreenPausedIO) {
+      offscreenPausedIO = new IntersectionObserver(
+        (entries) => {
+          for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i];
+            if (!entry.isIntersecting) continue;
+            const target = entry.target;
+            const fn = offscreenPausedCallbacks.get(target);
+            if (fn) fn();
+          }
+        },
+        { threshold: 0.5 }
+      );
+    }
+    offscreenPausedCallbacks.set(v, cb);
+    offscreenPausedIO.observe(v);
+  }
+
+  function unwatchOffscreenPausedVideo(v) {
+    if (!v || !offscreenPausedIO || !offscreenPausedCallbacks.has(v)) return;
+    offscreenPausedCallbacks.delete(v);
+    offscreenPausedIO.unobserve(v);
+  }
+
+  // ---------- 扫描并绑定页面上的 video（含开放与闭合 Shadow DOM） ----------
+  const observedShadows = new WeakSet();
+  let scanTimer = null;
+  const pendingAddedRoots = new Set();
+  let pendingRemovalCheck = false;
+
+  function scanSubtree(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      if (node.tagName === 'VIDEO') {
+        bindVideo(node);
+        return;
+      }
+      const sr0 = getShadowRoot(node);
+      if (sr0) {
+        observeShadowRoot(sr0);
+        scan(sr0);
+      }
+      if (!node.firstElementChild) return;
+      const list = node.querySelectorAll('video');
+      for (let i = 0; i < list.length; i++) bindVideo(list[i]);
+      const all = node.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const sr = getShadowRoot(all[i]);
+        if (sr) {
+          observeShadowRoot(sr);
+          scan(sr);
+        }
+      }
+    }
+  }
+
   function scan(root = document) {
     if (root === document) cleanupDetachedVideo();
     const list = root.querySelectorAll('video');
     for (let i = 0; i < list.length; i++) bindVideo(list[i]);
     const all = root.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
-      if (all[i].shadowRoot) scan(all[i].shadowRoot);
+      const sr = getShadowRoot(all[i]);
+      if (sr) {
+        observeShadowRoot(sr);
+        scan(sr);
+      }
     }
   }
 
-  scan();
+  function flushPendingMutations() {
+    scanTimer = null;
+    if (pendingRemovalCheck) {
+      pendingRemovalCheck = false;
+      cleanupDetachedVideo();
+    }
+    // 动态 HTMLCollection 在无 <video> 的网页上为 O(1) 零开销
+    const liveVideos = document.getElementsByTagName('video');
+    for (let i = 0; i < liveVideos.length; i++) bindVideo(liveVideos[i]);
 
-  // 站点 DOM 变化极频繁，这里做节流，避免扫描本身拖慢页面
-  let scanTimer = null;
-  const mo = new MutationObserver(() => {
+    if (pendingAddedRoots.size > 0) {
+      const roots = Array.from(pendingAddedRoots);
+      pendingAddedRoots.clear();
+      for (let i = 0; i < roots.length; i++) {
+        const el = roots[i];
+        if (el.isConnected) scanSubtree(el);
+      }
+    }
+  }
+
+  function onMutations(records) {
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (rec.removedNodes.length > 0 && activeVideo && !activeVideo.isConnected) {
+        pendingRemovalCheck = true;
+      }
+      const added = rec.addedNodes;
+      for (let j = 0; j < added.length; j++) {
+        const n = added[j];
+        if (n.nodeType !== 1) continue;
+        if (n.id === 'livetext-layer' || n.id === 'livetext-btn' || n.id === 'livetext-toast') continue;
+        if (n.tagName === 'VIDEO') {
+          bindVideo(n);
+        } else if (getShadowRoot(n) || n.firstElementChild) {
+          if (pendingAddedRoots.size < 200) pendingAddedRoots.add(n);
+        }
+      }
+    }
+    if (!pendingRemovalCheck && pendingAddedRoots.size === 0) return;
     if (scanTimer) return;
-    scanTimer = setTimeout(() => {
-      scanTimer = null;
-      scan();
-    }, 800);
-  });
+    scanTimer = setTimeout(flushPendingMutations, 800);
+  }
+
+  const mo = new MutationObserver(onMutations);
+  function observeShadowRoot(sr) {
+    if (!sr || observedShadows.has(sr)) return;
+    observedShadows.add(sr);
+    try {
+      mo.observe(sr, { childList: true, subtree: true });
+    } catch (_) {}
+  }
+
+  scan();
   mo.observe(document.documentElement, { childList: true, subtree: true });
+
+  // 计算视频在当前视口、祖先 overflow 裁切容器与非播放器吸顶导航栏下的实际可见区域。
+  // 用于对 #livetext-layer 施加 clip-path，避免页面滚动时文字层浮在吸顶导航栏或局部滚动容器外部。
+  function getVisibleClipRect(video) {
+    let left = 0;
+    let top = 0;
+    let right = window.innerWidth;
+    let bottom = window.innerHeight;
+
+    if (!video || !video.isConnected) return { left, top, right, bottom };
+
+    const fs = document.fullscreenElement || document.webkitFullscreenElement || null;
+    const inFullscreen = !!(fs && containsDeep(fs, video));
+
+    // 1. 沿祖先链与所有真正生效的 overflow 裁切容器求交。
+    // ⚠️ 两条 CSS 规范边界缺一不可：
+    //    ① 全屏元素（document.fullscreenElement）位于 Top Layer，绝不受其外部任何祖先的 overflow 裁切
+    //      （在 X.com 等站点，外层 overflow:hidden 容器会因播放器进入全屏脱离文档流而塌缩为 height=0，
+    //       越过 fs 继续求交会把 #livetext-layer 整层裁成 inset(100%) 导致画面上选不到任何字！）；
+    //    ② 网页全屏 / 弹窗常使用 position:fixed 脱离文档流，其外部普通 overflow:hidden 祖先同样不会裁切它
+    //      （只有建立了 fixed 包含块的祖先如 transform/filter/perspective/contain 才会裁切）。
+    let passedFixed = getComputedStyle(video).position === 'fixed';
+    for (
+      let cur = video.parentElement || (video.parentNode && video.parentNode.host) || null;
+      cur && cur !== document.body && cur !== document.documentElement;
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null
+    ) {
+      const cs = getComputedStyle(cur);
+      const createsFixedCB =
+        (cs.transform && cs.transform !== 'none') ||
+        (cs.filter && cs.filter !== 'none') ||
+        (cs.perspective && cs.perspective !== 'none') ||
+        (cs.backdropFilter && cs.backdropFilter !== 'none') ||
+        (cs.contain && /paint|layout|strict|content/.test(cs.contain));
+
+      if (!passedFixed || createsFixedCB) {
+        const ovX = cs.overflowX;
+        const ovY = cs.overflowY;
+        if (
+          ovX === 'hidden' || ovX === 'auto' || ovX === 'scroll' || ovX === 'clip' ||
+          ovY === 'hidden' || ovY === 'auto' || ovY === 'scroll' || ovY === 'clip'
+        ) {
+          const cr = cur.getBoundingClientRect();
+          if (ovX !== 'visible') {
+            left = Math.max(left, cr.left);
+            right = Math.min(right, cr.right);
+          }
+          if (ovY !== 'visible') {
+            top = Math.max(top, cr.top);
+            bottom = Math.min(bottom, cr.bottom);
+          }
+        }
+      }
+      if (inFullscreen && cur === fs) break;
+      if (cs.position === 'fixed') passedFixed = true;
+    }
+
+    // 2. 检测遮挡视频顶部的非播放器系吸顶/固定导航栏（position: fixed | sticky）。
+    //    全屏 Top Layer 位于所有页面导航栏之上，无需也不应做顶栏探测。
+    if (inFullscreen) return { left, top, right, bottom };
+
+    const vr = video.getBoundingClientRect();
+    const visL = Math.max(left, vr.left);
+    const visR = Math.min(right, vr.right);
+    const visT = Math.max(top, vr.top);
+    const visB = Math.min(bottom, vr.bottom);
+    if (visR - visL > 20 && visB - visT > 20 && visT < window.innerHeight * 0.35) {
+      const sampleXs = [visL + (visR - visL) * 0.25, visL + (visR - visL) * 0.5, visL + (visR - visL) * 0.75];
+      const probeY = Math.min(visB - 1, Math.max(2, visT + 4));
+      for (let xi = 0; xi < sampleXs.length; xi++) {
+        let stack;
+        try {
+          stack = document.elementsFromPoint(sampleXs[xi], probeY);
+        } catch (_) {
+          continue;
+        }
+        for (let si = 0; si < stack.length; si++) {
+          const el = stack[si];
+          if (!el || el.nodeType !== 1 || isOwnOverlayEl(el)) continue;
+          if (el === video || containsDeep(el, video)) break;
+          if (belongsToPlayerSubtree(el) || isVisuallyTransparent(el)) continue;
+          // 沿祖先找对应的 fixed/sticky 顶栏容器
+          let bar = null;
+          for (
+            let anc = el;
+            anc && anc !== document.body && anc !== document.documentElement;
+            anc = anc.parentElement
+          ) {
+            if (containsDeep(anc, video)) break;
+            const pos = getComputedStyle(anc).position;
+            if (pos === 'fixed' || pos === 'sticky') {
+              bar = anc;
+              break;
+            }
+          }
+          if (bar) {
+            const br = bar.getBoundingClientRect();
+            if (br.top <= visT + 8 && br.bottom > top && br.height > 0 && br.height < window.innerHeight * 0.4) {
+              top = Math.max(top, br.bottom);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    return { left, top, right, bottom };
+  }
+
+  function applyLayerClip(el, target, video) {
+    if (!el || !target) return;
+    const clip = getVisibleClipRect(video);
+    const ovL = Math.max(target.x, clip.left);
+    const ovT = Math.max(target.y, clip.top);
+    const ovR = Math.min(target.x + target.w, clip.right);
+    const ovB = Math.min(target.y + target.h, clip.bottom);
+    if (ovR - ovL <= 4 || ovB - ovT <= 4) {
+      el.style.clipPath = 'inset(100%)';
+      return;
+    }
+    const iTop = Math.max(0, clip.top - target.y);
+    const iRight = Math.max(0, target.x + target.w - clip.right);
+    const iBottom = Math.max(0, target.y + target.h - clip.bottom);
+    const iLeft = Math.max(0, clip.left - target.x);
+    if (iTop <= 0.5 && iRight <= 0.5 && iBottom <= 0.5 && iLeft <= 0.5) {
+      el.style.clipPath = '';
+    } else {
+      el.style.clipPath =
+        'inset(' + iTop.toFixed(1) + 'px ' + iRight.toFixed(1) + 'px ' + iBottom.toFixed(1) + 'px ' + iLeft.toFixed(1) + 'px)';
+    }
+  }
 
   // 全屏切换 / 窗口缩放 / 视频尺寸变化，这三类场景下浏览器要等一帧才会把布局算好。
   // 若事件一到就调 getBoundingClientRect()，拿到的是旧坐标 ——
@@ -1406,6 +1828,8 @@
   // 所以统一走这个「等两帧再重定位」的调度器。
   let relocatePending = false;
   function scheduleRelocate() {
+    // 无活跃视频且无文字层时直接早退，避免在普通非视频页面滚动时产生无意义的 rAF 唤醒
+    if (!activeVideo && !layer) return;
     if (relocatePending) return;
     relocatePending = true;
     requestAnimationFrame(() => {
@@ -1441,20 +1865,34 @@
               const target = subRectToViewport(raw, subRect);
               const oldW = parseFloat(layer.style.width) || 0;
               const oldH = parseFloat(layer.style.height) || 0;
-              // 纯滚动/位移时只移动容器，不重建文字节点，避免破坏当前选区。
+              // 纯滚动/位移时只移动容器并更新裁切，不重建文字节点，避免破坏当前选区。
               // 若尺寸或全屏挂载根变化，才重排文字框。
-              if (layer.parentNode === root && Math.abs(oldW - target.w) < 0.5 && Math.abs(oldH - target.h) < 0.5) {
+              if (
+                layer.parentNode === root &&
+                layer.childElementCount > 0 &&
+                Math.abs(oldW - target.w) < 0.5 &&
+                Math.abs(oldH - target.h) < 0.5
+              ) {
                 layer.style.left = target.x + 'px';
                 layer.style.top = target.y + 'px';
+                applyLayerClip(layer, target, video);
               } else {
                 const renderedCount = renderLayer(lines, target, {
                   showHint: hintVisible,
                   video,
                   rawAspect: aspectOf(raw),
                   subRect,
+                  keepCacheOnEmpty: true,
                 });
                 if (renderedCount > 0 && layer) {
                   layer.dataset.ltHinted = wasHinted ? '1' : '0';
+                } else if (renderedCount === 0 && layer && state === 'active') {
+                  // 全屏切换瞬间若因短暂过渡浮层导致 0 行可见，400ms 后自动尝试复排恢复
+                  setTimeout(() => {
+                    if (state === 'active' && layer && layer.childElementCount === 0 && layerVideo === video) {
+                      scheduleRelocate();
+                    }
+                  }, 400);
                 }
               }
             }
@@ -1478,6 +1916,7 @@
 
   window.addEventListener('resize', scheduleRelocate, true);
   document.addEventListener('fullscreenchange', scheduleRelocate);
+  document.addEventListener('webkitfullscreenchange', scheduleRelocate);
 
   // 页面滚动不应直接清除识别结果：Safari 风格的文字层应继续跟随视频。
   // scheduleRelocate 会更新位置；仅位置变化时保留原文字节点和当前选区。
@@ -1520,7 +1959,56 @@
     '[role="button"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], ' +
     '[role="menuitemradio"], [role="option"], [role="tab"], [role="switch"], ' +
     '[role="slider"], [role="checkbox"], [role="radio"], [role="menu"], ' +
-    'ul > li, ol > li, [contenteditable="true"]';
+    'ul > li, ol > li, [contenteditable="true"], [onclick], [tabindex]:not([tabindex="-1"])';
+
+  function hasOwnVisibleText(el) {
+    if (!el || !el.childNodes) return false;
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const n = el.childNodes[i];
+      if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length > 0) return true;
+    }
+    return false;
+  }
+
+  function parseBgAlpha(bg) {
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return 0;
+    const m = bg.match(/rgba?\([^,]+,[^,]+,[^,]+(?:,\s*([\d.]+))?\)/);
+    if (!m) return 1;
+    return m[1] === undefined ? 1 : parseFloat(m[1]) || 0;
+  }
+
+  function hasVisibleBoxStyle(cs) {
+    if (!cs) return false;
+    if (parseBgAlpha(cs.backgroundColor) >= 0.05) return true;
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') return true;
+    if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+    if (
+      (parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none') ||
+      (parseFloat(cs.borderRightWidth) > 0 && cs.borderRightStyle !== 'none') ||
+      (parseFloat(cs.borderBottomWidth) > 0 && cs.borderBottomStyle !== 'none') ||
+      (parseFloat(cs.borderLeftWidth) > 0 && cs.borderLeftStyle !== 'none')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 判断元素是否为覆盖大半视频画面的空白“点击播放/暂停遮罩层”。
+   *  许多播放器把点击遮罩作为 <video> 的同级 <div>（而非祖先），设 cursor:pointer 或 role="button"。
+   *  这类全画面空白手势层不是局部按钮，绝不能把整帧字幕全清掉。 */
+  function isFullVideoClickMask(el, video = activeVideo) {
+    if (!el || el.nodeType !== 1 || !video) return false;
+    const tag = el.tagName;
+    if (tag === 'A' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return false;
+    if (hasOwnVisibleText(el)) return false;
+    const vr = video.getBoundingClientRect();
+    if (vr.width <= 0 || vr.height <= 0) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < vr.width * 0.65 || r.height < vr.height * 0.65) return false;
+    const cs = getComputedStyle(el);
+    if (parseBgAlpha(cs.backgroundColor) >= 0.5) return false;
+    return true;
+  }
 
   /** 目标是否为播放器内的交互控件（画质/字幕/倍速菜单、分享按钮、片尾卡片等）。
    *  这些控件位于画面区域内且常高于底部 60px，绝不能被吞掉点击或触发 300ms 兜底播放。 */
@@ -1530,16 +2018,24 @@
     if (!hit || hit === video) return false;
     // 若命中元素本身包着 video（如某些播放器给外层容器标了 role="button" 或信息流 <li>），不视为独立控件
     if (containsDeep(hit, video)) return false;
+    // 覆盖大半画面的空白点击播放遮罩也不视为独立控件
+    if (isFullVideoClickMask(hit, video)) return false;
     return true;
   }
 
   /** 判断元素是否为位于 video 上方的非语义可点击控件（如用普通 <div>/<span> + cursor:pointer
-   *  实现的「取消连播」「推荐卡片」）。会排除从包着 video 的外层播放器容器纯 CSS 继承来的 pointer。 */
+   *  实现的「取消连播」「推荐卡片」）。兼容同级空白点击遮罩与外层带 cursor:pointer 的播放器容器。 */
   function isPointerControl(el, video = activeVideo) {
     if (!el || el.nodeType !== 1) return false;
+    if (isFullVideoClickMask(el, video)) return false;
+
+    const vr = video ? video.getBoundingClientRect() : null;
+    const vArea = vr ? vr.width * vr.height : 0;
+
     let cur = el;
     let sawPointer = false;
     let sawNonPointerBetween = false;
+    let hasExplicitControlCue = false;
     let stopAnc = null;
 
     while (cur && cur.nodeType === 1) {
@@ -1547,9 +2043,24 @@
         stopAnc = cur;
         break;
       }
-      const cursor = getComputedStyle(cur).cursor;
-      if (cursor === 'pointer') {
+      if (isFullVideoClickMask(cur, video)) {
+        cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null;
+        continue;
+      }
+      const cs = getComputedStyle(cur);
+      if (cs.cursor === 'pointer') {
         sawPointer = true;
+        if (!hasExplicitControlCue) {
+          if (cur.style && cur.style.cursor === 'pointer') {
+            hasExplicitControlCue = true;
+          } else if (vArea > 0 && cs.userSelect !== 'text') {
+            const cr = cur.getBoundingClientRect();
+            const cArea = cr.width * cr.height;
+            if (cArea > 0 && cArea < vArea * 0.45 && (hasVisibleBoxStyle(cs) || hasOwnVisibleText(cur))) {
+              hasExplicitControlCue = true;
+            }
+          }
+        }
       } else if (sawPointer) {
         sawNonPointerBetween = true;
       }
@@ -1559,7 +2070,7 @@
     if (!sawPointer) return false;
     if (sawNonPointerBetween) return true;
     if (stopAnc && getComputedStyle(stopAnc).cursor === 'pointer') {
-      return false;
+      return hasExplicitControlCue;
     }
     return true;
   }
@@ -1599,21 +2110,26 @@
       if (el === video) break;
 
       if (containsDeep(el, video)) {
-        // 若 video 位于开放 Shadow DOM 内部，下钻检查其内部叠在 video 上方的控件
-        if (el.shadowRoot && !visited.has(el.shadowRoot)) {
-          if (isPointBlockedByControl(x, y, video, el.shadowRoot, visited)) {
+        // 若 video 位于 Shadow DOM（含闭合）内部，下钻检查其内部叠在 video 上方的控件
+        const srInner = getShadowRoot(el);
+        if (srInner && !visited.has(srInner)) {
+          if (isPointBlockedByControl(x, y, video, srInner, visited)) {
             return true;
           }
         }
         break;
       }
 
+      // 跳过已淡出为透明（opacity≈0）但未设 pointer-events:none 的隐藏浮层，避免误杀画面文字
+      if (isVisuallyTransparent(el)) continue;
+
       if (isInteractiveControl(el, video) || isPointerControl(el, video)) {
         return true;
       }
 
-      if (el.shadowRoot && !visited.has(el.shadowRoot)) {
-        if (isPointBlockedByControl(x, y, video, el.shadowRoot, visited)) {
+      const sr = getShadowRoot(el);
+      if (sr && !visited.has(sr)) {
+        if (isPointBlockedByControl(x, y, video, sr, visited)) {
           return true;
         }
       }
@@ -1621,7 +2137,8 @@
     return false;
   }
 
-  /** 对单条 OCR 框进行多点采样：若其任一采样点落于视频上方的可点击控件上，则跳过该框。 */
+  /** 对单条 OCR 框进行多点采样：多数采样点（≥ 50%）落于可点击控件上才跳过，
+   *  避免长字幕某端擦过一个小角标就被整行误杀。 */
   function isLineBlockedByControl(l, f, video) {
     if (!video || !f || f.w <= 0 || f.h <= 0) return false;
     const left = f.x + l.x * f.w;
@@ -1650,9 +2167,12 @@
       }
     }
 
+    let blocked = 0;
+    const need = Math.ceil(points.length / 2);
     for (let i = 0; i < points.length; i++) {
       if (isPointBlockedByControl(points[i][0], points[i][1], video)) {
-        return true;
+        blocked++;
+        if (blocked >= need) return true;
       }
     }
     return false;
@@ -1701,18 +2221,63 @@
   }
 
   const DRAG_THRESHOLD_PX = 5;
+  const FALLBACK_PLAY_DELAY_MS = 300;
   let gesture = null; // 本次点击的起点 + 起手时有没有选区 + 是否从文字层起手
+  let lastClickMeta = null; // 供冒泡阶段校验本次 click 对应的 capture 手势（防空拖/键盘合成误播）
+  let fallbackPlayTimer = null;
+
+  function cancelFallbackPlay() {
+    if (fallbackPlayTimer !== null) {
+      clearTimeout(fallbackPlayTimer);
+      fallbackPlayTimer = null;
+    }
+  }
+
+  function scheduleFallbackPlay(v) {
+    if (!v) return;
+    cancelFallbackPlay();
+    fallbackPlayTimer = setTimeout(() => {
+      fallbackPlayTimer = null;
+      if (state === 'active' && v === activeVideo && v.isConnected && v.paused && !hasRealSelection()) {
+        v.play().catch(() => {});
+      }
+    }, FALLBACK_PLAY_DELAY_MS);
+  }
+
+  // 双击（进出全屏 / 双击选词）立刻取消第一次单击埋下的 300ms 兜底播放，防止双击全屏后视频意外开播
+  document.addEventListener(
+    'dblclick',
+    () => {
+      cancelFallbackPlay();
+    },
+    true
+  );
+
+  document.addEventListener(
+    'pointerdown',
+    (ev) => {
+      if (ev.button !== 0 || state !== 'active') return;
+      if (ev.target && isOwnUi(ev.target)) return;
+      if (!inOverlayZone(ev)) return;
+      if (hasRealSelection()) {
+        ev.stopPropagation();
+      }
+    },
+    true
+  );
 
   document.addEventListener(
     'mousedown',
     (ev) => {
       gesture = null;
+      lastClickMeta = null;
       // 只认左键。中键/右键（B站 有自己的右键菜单）一律不碰 ——
       // 否则我们那次 stopPropagation 可能把网站的右键菜单一起挡掉。
       if (ev.button !== 0) return;
+      if (ev.detail >= 2) cancelFallbackPlay();
       if (state !== 'active') return;
 
-      // 从文字块起手拖选：记下 fromLayer 但不拦 mousedown，
+      // 从文字块起手拖选或单击：记下 fromLayer 但不拦 mousedown，
       // 这样全屏下拖到空白区松手时，capture click 能拦住冒泡到播放器容器的 click。
       if (ev.target && ev.target.closest && ev.target.closest('.lt-t')) {
         gesture = {
@@ -1743,11 +2308,22 @@
     true
   );
 
+  // 对监听 pointerup/mouseup 切换播放的现代播放器，第一下“取消选中”时同步阻断其抬起事件
+  const stopSelectionRelease = (ev) => {
+    if (state !== 'active' || !gesture || gesture.fromLayer || !gesture.hadSelection) return;
+    if (isOwnUi(ev.target)) return;
+    if (!inOverlayZone(ev)) return;
+    ev.stopPropagation();
+  };
+  document.addEventListener('pointerup', stopSelectionRelease, true);
+  document.addEventListener('mouseup', stopSelectionRelease, true);
+
   document.addEventListener(
     'click',
     (ev) => {
       const g = gesture;
       gesture = null; // 一次性消费
+      lastClickMeta = null;
 
       if (state !== 'active') return;
       if (!g) return; // 没有对应的 mousedown（键盘触发 / 脚本合成）→ 不插手
@@ -1756,10 +2332,28 @@
         Math.abs(ev.clientX - g.x) > DRAG_THRESHOLD_PX ||
         Math.abs(ev.clientY - g.y) > DRAG_THRESHOLD_PX;
 
-      // 从文字层起手拖选，在空白区松手（全屏下 click 会落在公共祖先 fullscreenElement 上）
+      lastClickMeta = { ev, moved, hadSelection: g.hadSelection, fromLayer: g.fromLayer };
+
+      // 从文字层起手拖选或单击
       if (g.fromLayer) {
         if ((moved || hasRealSelection()) && !isOwnUi(ev.target) && belongsToPlayerSubtree(ev.target)) {
           ev.stopPropagation();
+          return;
+        }
+        // 在文字块上纯单击（未拖动、起手无选区、松手无选区、非双击选词）：
+        // 补齐文字块点击死区，延时 300ms 兜底恢复播放（若随后紧跟 dblclick 选词会被自动取消）
+        if (
+          !moved &&
+          !g.hadSelection &&
+          !hasRealSelection() &&
+          ev.detail === 1 &&
+          ev.target &&
+          ev.target.closest &&
+          ev.target.closest('.lt-t') &&
+          isUsable(activeVideo) &&
+          activeVideo.paused
+        ) {
+          scheduleFallbackPlay(activeVideo);
         }
         return;
       }
@@ -1780,7 +2374,7 @@
         const sel = window.getSelection();
         if (sel) sel.removeAllRanges(); // 兜一道：确保选区真的清掉
       }
-      // ③ 其余情况（起手时本来就没选区）→ 什么都不做，交给下面冒泡的兜底播放
+      // ③ 其余情况（起手时本来就没选区且未拖动）→ 交给下面冒泡的兜底播放
     },
     true
   );
@@ -1796,24 +2390,21 @@
   //   所以改成「先等 300ms，看网站有没有自己接走；它没接走我们才补」✓
   //   —— 会响应的网站（B站/YouTube）秒播，用户根本感受不到这 300ms；
   //      只有真不响应的（普通 <video controls>）才会等这 300ms ✓
-  const FALLBACK_PLAY_DELAY_MS = 300;
-
   document.addEventListener(
     'click',
     (ev) => {
+      const meta = lastClickMeta;
+      lastClickMeta = null;
       if (state !== 'active') return;
+      // 仅对同一次真实单点（未拖动、起手无选区、非双击）执行兜底，避免空拖或键盘合成 click 误播
+      if (!meta || meta.ev !== ev || meta.moved || meta.hadSelection || meta.fromLayer) return;
+      if (ev.detail !== 1) return;
       if (!inOverlayZone(ev)) return;
-      if (isOwnUi(ev.target)) return; // 小标 / 文字块上不插手（含"点小标补亮"那一支）
+      if (isOwnUi(ev.target)) return; // 小标 / 文字块上不插手（文字块已在 capture 阶段独立处理）
       if (hasRealSelection()) return; // 还有选区 ⇒ 是拖选，不是"第二下"
       if (!activeVideo.paused) return; // 网站已经处理了 → 不插嘴
 
-      const v = activeVideo;
-      setTimeout(() => {
-        // 再确认一次：这 300ms 里网站可能已经自己播起来了
-        if (state === 'active' && v === activeVideo && v.isConnected && v.paused) {
-          v.play().catch(() => {});
-        }
-      }, FALLBACK_PLAY_DELAY_MS);
+      scheduleFallbackPlay(activeVideo);
     },
     false
   );
@@ -1845,8 +2436,13 @@
 
       if (hasRealSelection()) {
         const sel = window.getSelection();
-        if (sel) sel.removeAllRanges();
-        return;
+        if (
+          sel &&
+          (containsDeep(layer, sel.anchorNode) || containsDeep(layer, sel.focusNode))
+        ) {
+          sel.removeAllRanges();
+          return;
+        }
       }
       clearLayer();
     },
@@ -1867,7 +2463,8 @@
     }
     const all = root.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
-      if (all[i].shadowRoot) findLargestMainVideo(all[i].shadowRoot, best);
+      const sr = getShadowRoot(all[i]);
+      if (sr) findLargestMainVideo(sr, best);
     }
     return best.v;
   }
@@ -1917,10 +2514,44 @@
 
   try {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-      if (msg && msg.type === 'toggle-livetext') {
+      if (!msg || typeof msg !== 'object') return false;
+      if (msg.type === 'toggle-livetext') {
         if (msg.iframeOnly && window === window.top) return false;
         const handled = handleShortcutToggle();
         sendResponse({ handled });
+        return false;
+      }
+      if (msg.type === 'probe-livetext-target') {
+        if (window === window.top || typeof msg.probeId !== 'string' || !msg.probeId) return false;
+        scan();
+        const v =
+          isUsable(activeVideo) && isMainVideo(activeVideo)
+            ? activeVideo
+            : findLargestMainVideo();
+        if (v) {
+          const r = v.getBoundingClientRect();
+          const area = r.width * r.height;
+          if (area > 0) {
+            try {
+              chrome.runtime.sendMessage({
+                type: 'probe-livetext-result',
+                probeId: msg.probeId,
+                area,
+                focused: document.hasFocus(),
+                isActive: state === 'active' || state === 'busy',
+              });
+            } catch (_) {}
+          }
+        }
+        return false;
+      }
+      if (msg.type === 'frame-offset-ping-parent') {
+        if (typeof msg.nonce === 'string' && msg.nonce && window !== window.top) {
+          try {
+            window.parent.postMessage({ __ltFrameNonce: msg.nonce }, '*');
+          } catch (_) {}
+        }
+        sendResponse({ ok: true });
         return false;
       }
       return false;

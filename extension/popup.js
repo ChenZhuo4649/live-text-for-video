@@ -21,10 +21,21 @@ function syncHintDisabled() {
 }
 
 chrome.storage.sync.get({ langs: DEFAULT_LANGS, autoRecognize: false, showHint: false }, (v) => {
-  const cur = (Array.isArray(v.langs) && v.langs.length ? v.langs : DEFAULT_LANGS).join(',');
-  for (const r of radios) r.checked = r.value === cur;
-  autoBox.checked = !!v.autoRecognize;
-  hintBox.checked = !!v.showHint;
+  const data = !chrome.runtime.lastError && v ? v : {};
+  const cur = (Array.isArray(data.langs) && data.langs.length ? data.langs : DEFAULT_LANGS).join(',');
+  let matched = false;
+  for (const r of radios) {
+    const hit = r.value === cur;
+    r.checked = hit;
+    if (hit) matched = true;
+  }
+  // 若同步来的历史/自定义值不在 3 个预设中，回退勾选 auto，避免界面全部未选
+  if (!matched) {
+    const def = radios.find((r) => r.value === 'auto') || radios[0];
+    if (def) def.checked = true;
+  }
+  autoBox.checked = !!data.autoRecognize;
+  hintBox.checked = !!data.showHint;
   syncHintDisabled();
 });
 
@@ -64,15 +75,21 @@ if (statusEl && statusTextEl) {
       statusTextEl.textContent = '扩展通信异常：' + lastErr.message;
       return;
     }
-    // 兼容旧版未实现 ping 的后端：只要没有「未连接」错误即说明 Native Messaging 已打通
-    const connected =
-      resp && (resp.pong === true || resp.ok === true || !String(resp.error || '').includes('未连接'));
+    // 仅在后端明确返回 pong/ok（或旧版未实现 ping 但实际已联通、报错含「缺少 png」）时判就绪；
+    // 其它任何 ok:false（超时、返回为空、异常断开等）一律明确标红并展示原因。
+    const errText = resp && resp.error ? String(resp.error) : '';
+    const connected = !!(
+      resp &&
+      (resp.pong === true || resp.ok === true || errText.includes('缺少 png'))
+    );
     if (connected) {
       statusEl.className = 'status ok';
       statusTextEl.textContent = '本机 Vision 引擎就绪';
     } else {
       statusEl.className = 'status err';
-      statusTextEl.textContent = '本机引擎未连接（请运行 install.sh）';
+      statusTextEl.textContent = errText && !errText.includes('未连接')
+        ? '本机引擎异常：' + errText
+        : '本机引擎未连接（请运行 install.sh）';
     }
   });
 }

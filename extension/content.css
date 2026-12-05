@@ -1,6 +1,6 @@
 /* Live Text for Video — 注入样式
  * 小标固定定位（视口坐标），文本层覆盖在视频画面区域上。
- * 文本层的核心技巧：文字 color 透明 → 视觉上不存在；但它是真 DOM 文本 → 可拖选、可复制。
+ * 文本层的核心技巧：文字 -webkit-text-fill-color 透明 → 视觉上不存在；但它是真 DOM 文本 → 可拖选、可复制。
  */
 
 #livetext-btn {
@@ -8,55 +8,64 @@
   z-index: 2147483647 !important;
   width: 34px !important;
   height: 34px !important;
+  min-width: 34px !important;
+  max-width: 34px !important;
+  min-height: 34px !important;
+  max-height: 34px !important;
   margin: 0 !important;
   padding: 0 !important;
   box-sizing: border-box !important;
-  border: 0.5px solid rgba(255, 255, 255, 0.3);
-  border-radius: 50%;
-  background: rgba(28, 28, 30, 0.72);
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  border: 0.5px solid rgba(255, 255, 255, 0.3) !important;
+  border-radius: 50% !important;
+  box-shadow: none !important;
+  background: rgba(28, 28, 30, 0.72) !important;
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
-  color: #ffffff;
-  cursor: pointer;
+  color: #ffffff !important;
+  font-size: 0 !important;
+  line-height: 0 !important;
+  cursor: pointer !important;
   display: flex !important;
-  align-items: center;
-  justify-content: center;
+  align-items: center !important;
+  justify-content: center !important;
   opacity: 0 !important;
-  transform: scale(0.85);
+  transform: scale(0.85) !important;
   pointer-events: none !important;
-  outline: none;
-  transition: opacity 0.16s ease, transform 0.16s ease, background 0.16s ease;
+  outline: none !important;
+  transition: opacity 0.16s ease, transform 0.16s ease, background 0.16s ease !important;
 }
 
 #livetext-btn.lt-show {
   opacity: 1 !important;
-  transform: scale(1);
+  transform: scale(1) !important;
   pointer-events: auto !important;
 }
 
 #livetext-btn:hover {
-  background: rgba(44, 44, 46, 0.88);
+  background: rgba(44, 44, 46, 0.88) !important;
 }
 
 #livetext-btn.lt-busy {
-  background: rgba(28, 28, 30, 0.88);
+  background: rgba(28, 28, 30, 0.88) !important;
   pointer-events: none !important;
 }
 
 #livetext-btn.lt-busy svg,
 #livetext-btn.lt-busy img {
-  animation: lt-spin 0.9s linear infinite;
-  transform-origin: 50% 50%;
+  animation: lt-spin 0.9s linear infinite !important;
+  transform-origin: 50% 50% !important;
 }
 
 #livetext-btn.lt-active {
-  background: rgba(10, 132, 255, 0.92);
-  border-color: rgba(255, 255, 255, 0.5);
+  background: rgba(10, 132, 255, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.5) !important;
 }
 
 #livetext-btn.lt-error {
-  background: rgba(255, 59, 48, 0.95);
-  border-color: rgba(255, 255, 255, 0.6);
+  background: rgba(255, 59, 48, 0.95) !important;
+  border-color: rgba(255, 255, 255, 0.6) !important;
 }
 
 /* 图标不该拦截点击 —— 否则点在图标上时事件落在图标而不是按钮本身。
@@ -71,9 +80,16 @@
   display: block !important;
   width: 17px !important;
   height: 17px !important;
+  min-width: 17px !important;
+  max-width: 17px !important;
+  min-height: 17px !important;
+  max-height: 17px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
   color: #ffffff !important;
-  flex: 0 0 auto;
-  pointer-events: none;
+  flex: 0 0 auto !important;
+  pointer-events: none !important;
 }
 
 @keyframes lt-spin {
@@ -96,39 +112,51 @@
   padding: 0 !important;
   border: 0 !important;
   transform: none !important;
+  background: transparent !important;
   z-index: 2147483646 !important;
   pointer-events: none !important;
   overflow: hidden !important;
 }
 
 #livetext-layer .lt-t {
-  /* 同理加固：文字块也不能被站点规则设成 display:none / 改成 static / 注入 padding 或加粗。 */
+  /* 同理加固：文字块不能被站点规则设成 display:none / 改定位 / 注入阴影、下划线或强制换行。 */
   display: block !important;
   position: absolute !important;
   visibility: visible !important;
   opacity: 1 !important;
+  box-sizing: content-box !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  min-height: 0 !important;
+  max-height: none !important;
   margin: 0 !important;
   padding: 0 !important;
   border: 0 !important;
   transform: none !important;
+  filter: none !important;
+  background: transparent !important;
   font-weight: 400 !important;
   font-style: normal !important;
   text-transform: none !important;
   text-indent: 0 !important;
   text-align: left !important;
+  text-shadow: none !important;
+  text-decoration: none !important;
+  direction: ltr !important;
+  unicode-bidi: normal !important;
+  word-spacing: normal !important;
   /* 关键：用 -webkit-text-fill-color 让文字不可见，而不是 color: transparent。
      原因：外部词典扩展（Yomitan 等）很可能用 color 判断"这段文字是否可见正文"，
      若 color 本身就是 transparent 可能被直接跳过。
-     这样写 color 是白色的、只是文字填充被设成透明 —— 视觉上完全一样（看不见），
-     但对可见性判断友好得多。 */
-  color: #ffffff;
-  -webkit-text-fill-color: transparent;
-  white-space: pre;
+     同时显式关闭 text-shadow / text-decoration，避免继承父容器阴影把透明字画成重影。 */
+  color: #ffffff !important;
+  -webkit-text-fill-color: transparent !important;
+  white-space: pre !important;
   pointer-events: auto !important;
   user-select: text !important;
   -webkit-user-select: text !important;
-  cursor: text;
-  font-family: -apple-system, "Hiragino Sans", "PingFang SC", "Microsoft YaHei", sans-serif;
+  cursor: text !important;
+  font-family: -apple-system, "Hiragino Sans", "PingFang SC", "Microsoft YaHei", sans-serif !important;
 }
 
 /* ⚠️ 选中时必须让文字显形。
@@ -140,29 +168,31 @@
  *
  * 不选中时依然完全透明（见上面 .lt-t 的规则），不影响看片。 */
 #livetext-layer .lt-t::selection {
-  background: rgba(10, 132, 255, 0.45);
+  background: rgba(10, 132, 255, 0.45) !important;
   -webkit-text-fill-color: #ffffff !important;
   color: #ffffff !important;
   /* 浅色画面上纯白字会糊在一起，加一点阴影保证可读 */
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55) !important;
 }
 
 /* 识别完成时整体亮一下再淡出，让用户知道「哪里有字」。
    没有这个提示的话，文字全透明，用户根本找不到可以拖的地方。 */
 #livetext-layer.lt-hint .lt-t {
-  background: rgba(10, 132, 255, 0.30);
-  border-radius: 3px;
-  transition: background 0.6s ease;
+  background: rgba(10, 132, 255, 0.30) !important;
+  border-radius: 3px !important;
+  transition: background 0.6s ease !important;
 }
 
 /* 鼠标悬停时高亮那一块，方便定位 */
 #livetext-layer .lt-t:hover {
-  background: rgba(10, 132, 255, 0.26);
-  border-radius: 3px;
+  background: rgba(10, 132, 255, 0.26) !important;
+  border-radius: 3px !important;
 }
 
 /* 轻量磨砂提示胶囊：报错、复制成功、快捷触发时浮在按钮上方，不遮挡操作 */
 #livetext-toast {
+  display: block !important;
+  visibility: visible !important;
   position: fixed !important;
   z-index: 2147483647 !important;
   margin: 0 !important;
@@ -185,6 +215,11 @@
   opacity: 0 !important;
   transform: translateY(4px) !important;
   transition: opacity 0.18s ease, transform 0.18s ease !important;
+}
+
+#livetext-toast.lt-toast-error {
+  background: rgba(215, 42, 34, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.35) !important;
 }
 
 #livetext-toast.lt-toast-show {
