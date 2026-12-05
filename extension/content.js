@@ -61,7 +61,14 @@
       }
       if (changes.autoRecognize) {
         AUTO_ON_PAUSE = !!changes.autoRecognize.newValue;
-        if (AUTO_ON_PAUSE && wantBtn && state === 'idle' && isUsable(activeVideo) && activeVideo.paused) {
+        if (
+          AUTO_ON_PAUSE &&
+          wantBtn &&
+          state === 'idle' &&
+          isUsable(activeVideo) &&
+          activeVideo.paused &&
+          !isVideoEnded(activeVideo)
+        ) {
           scheduleAutoRecognize(activeVideo);
         }
       }
@@ -170,6 +177,14 @@
 
   function isUsable(v) {
     return !!v && v.isConnected && v.videoWidth > 0 && v.videoHeight > 0;
+  }
+
+  // 判断视频是否已处于自然播完态（含播放器在播完前 0.5s 内触发暂停/结尾页的临界态）。
+  // 播完态下绝不触发「暂停时自动识别」，避免对结尾推荐页做 OCR 干扰「取消连播」等交互。
+  function isVideoEnded(v) {
+    if (!v) return false;
+    if (v.ended) return true;
+    return Number.isFinite(v.duration) && v.duration > 1 && v.currentTime >= v.duration - 0.5;
   }
 
   // 页面上不止一个 <video>：B 站把鼠标移到推荐视频上会自动预览播放，
@@ -765,8 +780,32 @@
   // 这样 Yomitan 这类日语词典扩展能扫描到这些文本节点，从而支持悬停查词。
   // video：这层文字是为哪个视频生成的。显式传进来而不是读 activeVideo ——
   //        识别是异步的，中途主视频可能已经换了人，按 activeVideo 记会把主人记错。
+  // 返回值：实际渲染出的 .lt-t 条数（若全部被视频上方的可点击控件避让过滤掉，返回 0 且不留空层）。
   function renderLayer(lines, f, { showHint = true, video = null, rawAspect = 0, subRect = null } = {}) {
+    // 必须先移除旧层，避免旧 .lt-t 干扰后续 elementsFromPoint 命中检测
     if (layer && layer.isConnected) layer.remove();
+    layer = null;
+
+    const targetVideo = video || activeVideo;
+    const visibleLines = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!isLineBlockedByControl(lines[i], f, targetVideo)) {
+        visibleLines.push(lines[i]);
+      }
+    }
+
+    if (!visibleLines.length) {
+      clearLayer();
+      return 0;
+    }
+
+    // video 元素自身全屏时无处可挂（见 mountRoot 注释）。
+    // 与其「OCR 明明成功了，界面却什么都不出现」，不如明确报错让用户知道原因。
+    const root = mountRoot();
+    if (!root) {
+      clearLayer();
+      throw new Error('视频元素自身全屏时无法叠加文字层，退出全屏（Esc）后再试');
+    }
 
     const el = document.createElement('div');
     el.id = 'livetext-layer';
@@ -783,7 +822,7 @@
 
     const pending = [];
 
-    for (const l of lines) {
+    for (const l of visibleLines) {
       const s = document.createElement('span');
       s.className = 'lt-t';
 
@@ -820,15 +859,9 @@
       el.appendChild(s);
     }
 
-    // video 元素自身全屏时无处可挂（见 mountRoot 注释）。
-    // 与其「OCR 明明成功了，界面却什么都不出现」，不如明确报错让用户知道原因。
-    const root = mountRoot();
-    if (!root) {
-      throw new Error('视频元素自身全屏时无法叠加文字层，退出全屏（Esc）后再试');
-    }
     root.appendChild(el);
     layer = el;
-    layerVideo = video || activeVideo;
+    layerVideo = targetVideo;
     layerLines = lines;
     layerAspect = rawAspect || aspectOf(f);
     layerSubRect = subRect || { rx: 0, ry: 0, rw: 1, rh: 1 };
@@ -879,6 +912,7 @@
     // 同时把「这层亮过没有」记在元素上，onBtnClick 靠它判断第一次点击是补亮还是收起。
     el.dataset.ltHinted = showHint ? '1' : '0';
     if (showHint) applyHint(el);
+    return visibleLines.length;
   }
 
   // ---------- 主流程 ----------
@@ -1020,19 +1054,43 @@
         rw: f.w / raw0.w,
         rh: f.h / raw0.h,
       };
+      if (auto && isVideoEnded(v)) {
+        state = 'idle';
+        releaseBusy();
+        clearLayer();
+        hideBtn();
+        return;
+      }
       const targetRect = subRectToViewport(raw1, subRect);
-      renderLayer(lines, targetRect, {
+      const renderedCount = renderLayer(lines, targetRect, {
         showHint,
         video: v,
         rawAspect: aspectOf(raw1),
         subRect,
       });
+      if (!renderedCount) {
+        // 识别出的文字全部落在视频上方的可点击控件/推荐浮层上，已全部避让：
+        // 按「当前画面未识别到文字」静默/正常结束，不留空层也不报错。
+        state = 'idle';
+        releaseBusy();
+        btn.classList.remove('lt-busy', 'lt-active');
+        btn.title = auto ? DEFAULT_BTN_TITLE : '当前画面未识别到文字';
+        console.log(
+          '[Live Text] 当前画面未识别到文字（可点击控件上的 ' + lines.length + ' 处文字已自动避让），耗时 ' +
+          res.elapsed_ms + 'ms'
+        );
+        return;
+      }
       state = 'active';
       releaseBusy();
       btn.classList.remove('lt-busy');
       btn.classList.add('lt-active');
-      btn.title = '已识别 ' + lines.length + ' 处文字，鼠标移到画面上拖选即可复制';
-      console.log('[Live Text] 识别到 ' + lines.length + ' 行，耗时 ' + res.elapsed_ms + 'ms');
+      btn.title = '已识别 ' + renderedCount + ' 处文字，鼠标移到画面上拖选即可复制';
+      console.log(
+        '[Live Text] 识别到 ' + renderedCount + ' 行' +
+        (renderedCount < lines.length ? '（已避让控件 ' + (lines.length - renderedCount) + ' 行）' : '') +
+        '，耗时 ' + res.elapsed_ms + 'ms'
+      );
     } catch (err) {
       // 扩展已重载/更新导致旧页面上下文失效：静默收起，不弹红点也不报错
       if (!isContextValid() || /Extension context invalidated/i.test(String(err))) {
@@ -1136,6 +1194,8 @@
   let autoTimer = null;
   function scheduleAutoRecognize(v) {
     clearTimeout(autoTimer);
+    autoTimer = null;
+    if (isVideoEnded(v)) return;
     autoTimer = setTimeout(() => {
       autoTimer = null;
       if (!AUTO_ON_PAUSE) return;
@@ -1144,7 +1204,7 @@
       // 而后台标签是用户主动切走的，不该给他弹一条"抓帧失败"的错误 —— 那不是他的操作。
       // （同理，面板里那颗小标也没人点得到。）
       if (document.hidden) return;
-      if (!v.paused || !isUsable(v)) return;
+      if (!v.paused || !isUsable(v) || isVideoEnded(v)) return;
       if (activeVideo !== v) return;
       if (state !== 'idle') return;
       if (!btn || !btn.classList.contains('lt-show')) return;
@@ -1170,17 +1230,43 @@
         // 只认主视频 —— 推荐视频的悬停预览窗也会 pause，
         // 不过滤的话那个小窗上也会冒出小标
         if (!isMainVideo(v)) return;
-        showBtn(v);
         if (shortcutPendingVideo === v) {
           shortcutPendingVideo = null;
+          showBtn(v);
           cancelAutoRecognize();
           runRecognize({ showHint: true });
           return;
         }
+        // 视频自然播完时浏览器也会触发 pause：不要当成用户暂停去自动识别结尾推荐页，
+        // 同时清理旧文字层与小标，避免干扰「取消连播」等结尾交互。
+        if (isVideoEnded(v)) {
+          if (activeVideo === v) {
+            taskToken++;
+            cancelAutoRecognize();
+            clearLayer();
+            hideBtn();
+          }
+          return;
+        }
+        showBtn(v);
         // 开了「暂停即识别」就顺手跑一次，不用再点小标。
         // 这里**故意不先判 AUTO_ON_PAUSE**：开关值从 chrome.storage 异步读来，
         // 但 600ms 后定时器真正执行时才读一次 —— 那时值一定已经到位，更稳。
         scheduleAutoRecognize(v);
+      },
+      true
+    );
+
+    v.addEventListener(
+      'ended',
+      () => {
+        if (shortcutPendingVideo === v) shortcutPendingVideo = null;
+        if (activeVideo === v) {
+          taskToken++;
+          cancelAutoRecognize();
+          clearLayer();
+          hideBtn();
+        }
       },
       true
     );
@@ -1199,7 +1285,7 @@
     let hasPlayed = false;
     const checkAlreadyPaused = () => {
       if (bootChecked || hasPlayed) return;
-      if (!v.paused || !isMainVideo(v)) return;
+      if (!v.paused || !isMainVideo(v) || isVideoEnded(v)) return;
       // 已经有正在服务的主视频时，后加载完元数据的次视频不能抢占焦点
       if (activeVideo && activeVideo !== v && isUsable(activeVideo)) return;
       bootChecked = true;
@@ -1242,12 +1328,30 @@
     v.addEventListener(
       'seeked',
       () => {
-        if (activeVideo !== v || !v.paused) return;
-        if (state === 'active' || state === 'busy') {
-          taskToken++;
-          clearLayer();
+        if (!v.paused || !isMainVideo(v)) return;
+        if (isVideoEnded(v)) {
+          if (activeVideo === v) {
+            taskToken++;
+            cancelAutoRecognize();
+            clearLayer();
+            hideBtn();
+          }
+          return;
         }
-        if (wantBtn) scheduleAutoRecognize(v);
+        if (activeVideo === v) {
+          if (state === 'active' || state === 'busy') {
+            taskToken++;
+            clearLayer();
+          }
+          // 从播完态拖回进度条时，恢复小标显示与暂停自动识别
+          if (!wantBtn) showBtn(v);
+          scheduleAutoRecognize(v);
+        } else if (!activeVideo || !isUsable(activeVideo) || !isMainVideo(activeVideo)) {
+          // 视频一直自动播放到播完、从未暂停过（activeVideo 尚未绑定），
+          // 用户在播完态直接拖回进度条时也要恢复小标与自动识别。
+          showBtn(v);
+          scheduleAutoRecognize(v);
+        }
       },
       true
     );
@@ -1343,13 +1447,15 @@
                 layer.style.left = target.x + 'px';
                 layer.style.top = target.y + 'px';
               } else {
-                renderLayer(lines, target, {
+                const renderedCount = renderLayer(lines, target, {
                   showHint: hintVisible,
                   video,
                   rawAspect: aspectOf(raw),
                   subRect,
                 });
-                if (layer) layer.dataset.ltHinted = wasHinted ? '1' : '0';
+                if (renderedCount > 0 && layer) {
+                  layer.dataset.ltHinted = wasHinted ? '1' : '0';
+                }
               }
             }
           }
@@ -1418,13 +1524,138 @@
 
   /** 目标是否为播放器内的交互控件（画质/字幕/倍速菜单、分享按钮、片尾卡片等）。
    *  这些控件位于画面区域内且常高于底部 60px，绝不能被吞掉点击或触发 300ms 兜底播放。 */
-  function isInteractiveControl(t) {
+  function isInteractiveControl(t, video = activeVideo) {
     if (!t || !t.closest) return false;
     const hit = t.closest(INTERACTIVE_SELECTOR);
-    if (!hit || hit === activeVideo) return false;
+    if (!hit || hit === video) return false;
     // 若命中元素本身包着 video（如某些播放器给外层容器标了 role="button" 或信息流 <li>），不视为独立控件
-    if (hit.contains && hit.contains(activeVideo)) return false;
+    if (containsDeep(hit, video)) return false;
     return true;
+  }
+
+  /** 判断元素是否为位于 video 上方的非语义可点击控件（如用普通 <div>/<span> + cursor:pointer
+   *  实现的「取消连播」「推荐卡片」）。会排除从包着 video 的外层播放器容器纯 CSS 继承来的 pointer。 */
+  function isPointerControl(el, video = activeVideo) {
+    if (!el || el.nodeType !== 1) return false;
+    let cur = el;
+    let sawPointer = false;
+    let sawNonPointerBetween = false;
+    let stopAnc = null;
+
+    while (cur && cur.nodeType === 1) {
+      if (cur === video || containsDeep(cur, video)) {
+        stopAnc = cur;
+        break;
+      }
+      const cursor = getComputedStyle(cur).cursor;
+      if (cursor === 'pointer') {
+        sawPointer = true;
+      } else if (sawPointer) {
+        sawNonPointerBetween = true;
+      }
+      cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null;
+    }
+
+    if (!sawPointer) return false;
+    if (sawNonPointerBetween) return true;
+    if (stopAnc && getComputedStyle(stopAnc).cursor === 'pointer') {
+      return false;
+    }
+    return true;
+  }
+
+  function isOwnOverlayEl(el) {
+    if (!el || !el.closest) return false;
+    return !!(
+      el.closest('#livetext-layer') ||
+      el.closest('#livetext-btn') ||
+      el.closest('#livetext-toast')
+    );
+  }
+
+  /** 检测视口坐标 (x, y) 处、视觉上排在 video 上方的 DOM 栈中是否存在可点击交互控件。 */
+  function isPointBlockedByControl(x, y, video, root = document, visited = new Set()) {
+    if (!root || typeof root.elementsFromPoint !== 'function') return false;
+    if (visited.has(root)) return false;
+    visited.add(root);
+
+    if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
+      return false;
+    }
+
+    let stack;
+    try {
+      stack = root.elementsFromPoint(x, y);
+    } catch (_) {
+      return false;
+    }
+    if (!stack || !stack.length) return false;
+
+    for (let i = 0; i < stack.length; i++) {
+      const el = stack[i];
+      if (!el || el.nodeType !== 1) continue;
+      if (isOwnOverlayEl(el)) continue;
+
+      if (el === video) break;
+
+      if (containsDeep(el, video)) {
+        // 若 video 位于开放 Shadow DOM 内部，下钻检查其内部叠在 video 上方的控件
+        if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+          if (isPointBlockedByControl(x, y, video, el.shadowRoot, visited)) {
+            return true;
+          }
+        }
+        break;
+      }
+
+      if (isInteractiveControl(el, video) || isPointerControl(el, video)) {
+        return true;
+      }
+
+      if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+        if (isPointBlockedByControl(x, y, video, el.shadowRoot, visited)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 对单条 OCR 框进行多点采样：若其任一采样点落于视频上方的可点击控件上，则跳过该框。 */
+  function isLineBlockedByControl(l, f, video) {
+    if (!video || !f || f.w <= 0 || f.h <= 0) return false;
+    const left = f.x + l.x * f.w;
+    const top = f.y + (1 - l.y - l.h) * f.h;
+    const wPx = l.w * f.w;
+    const hPx = l.h * f.h;
+    if (wPx <= 0 || hPx <= 0) return false;
+
+    const cx = left + wPx * 0.5;
+    const cy = top + hPx * 0.5;
+    const points = [[cx, cy]];
+
+    if (wPx >= hPx) {
+      if (wPx >= 12) {
+        points.push([left + wPx * 0.2, cy], [left + wPx * 0.8, cy]);
+      }
+      if (wPx >= 160) {
+        points.push([left + wPx * 0.35, cy], [left + wPx * 0.65, cy]);
+      }
+    } else {
+      if (hPx >= 12) {
+        points.push([cx, top + hPx * 0.2], [cx, top + hPx * 0.8]);
+      }
+      if (hPx >= 160) {
+        points.push([cx, top + hPx * 0.35], [cx, top + hPx * 0.65]);
+      }
+    }
+
+    for (let i = 0; i < points.length; i++) {
+      if (isPointBlockedByControl(points[i][0], points[i][1], video)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function belongsToPlayerSubtree(t) {
@@ -1445,8 +1676,10 @@
     if (!isUsable(activeVideo)) return false;
     // ① 必须属于播放器自己那一支（第三方词典/翻译工具的浮条绝不能被接管）
     if (!belongsToPlayerSubtree(ev.target)) return false;
-    // ② 播放器自身的交互控件（设置菜单、画质、字幕、分享按钮等）绝不接管
-    if (isInteractiveControl(ev.target)) return false;
+    // ② 播放器自身的交互控件（设置菜单、画质、字幕、分享按钮、cursor:pointer 非语义按钮等）绝不接管
+    if (isInteractiveControl(ev.target, activeVideo) || isPointerControl(ev.target, activeVideo)) {
+      return false;
+    }
 
     const f = frameRect(activeVideo);
     if (ev.clientX < f.x || ev.clientX > f.x + f.w) return false;
